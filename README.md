@@ -15,6 +15,10 @@ repository on a branch of its own.
 The GCC options described are `-fremap-arrays`, `-flto-loop-fusion`,
 `-fstore-loaded-memory`, `-fruntime-overlap-check=` and `-floop-unfolding`.
 
+The program that loop fusion was measured on, libquantum 0.2.4, is at
+https://github.com/steleman/libquantum-0.2.4. The options reference has the
+commands to build and run it, before and after, from a clone.
+
 The same documents are in the LLVM repository,
 https://github.com/steleman/llvm-23.1.8, in `research-docs/` on the branch
 `loop-advisor`.
