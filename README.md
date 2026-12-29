@@ -1,0 +1,20 @@
+# Research documents
+
+This branch holds the documents of the loop optimization work, as LaTeX
+source and as PDF. It has no compiler source: the GCC 16.2.1 source with
+the changes that the documents describe will be published in this
+repository on a branch of its own.
+
+| Document | What it covers |
+|---|---|
+| `research-docs/flags_and_knobs` | Every option, for Clang and for GCC, with what was measured and how to reproduce it |
+| `research-docs/loop-unrolling/design` | The remainder of loops unrolled at run time (LLVM) |
+| `research-docs/array-remapping/design` | Array remapping: `-farray-remapping` in Clang, `-fremap-arrays` in GCC |
+| `research-docs/loop-fusion/design` | Loop fusion at link time: `-flto-loop-fusion` in Clang and in GCC |
+
+The GCC options described are `-fremap-arrays`, `-flto-loop-fusion`,
+`-fstore-loaded-memory`, `-fruntime-overlap-check=` and `-floop-unfolding`.
+
+The same documents are in the LLVM repository,
+https://github.com/steleman/llvm-23.1.8, in `research-docs/` on the branch
+`loop-advisor`.
