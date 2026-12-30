@@ -1112,11 +1112,7 @@ finish_options (struct gcc_options *opts, struct gcc_options *opts_set,
      are called: a loop between a few tests is somewhat over the usual
      limit.  */
   if (opts->x_flag_lto_loop_fusion)
-    {
-      SET_OPTION_IF_UNSET (opts, opts_set, param_max_inline_insns_auto, 60);
-      /* They are called in many places.  */
-      SET_OPTION_IF_UNSET (opts, opts_set, param_inline_unit_growth, 300);
-    }
+    SET_OPTION_IF_UNSET (opts, opts_set, param_max_inline_insns_auto, 60);
 
   if (opts->x_dump_base_name
       && ! opts->x_dump_base_name_prefixed)

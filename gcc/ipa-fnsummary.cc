@@ -2955,6 +2955,7 @@ analyze_function_body (struct cgraph_node *node, bool early)
     compute_bb_predicates (&fbi, node, info, params_summary);
   find_necessary_statements (node);
   const profile_count entry_count = ENTRY_BLOCK_PTR_FOR_FN (cfun)->count;
+  info->has_loop = mark_dfs_back_edges ();
   order = XNEWVEC (int, n_basic_blocks_for_fn (cfun));
   nblocks = pre_and_rev_post_order_compute (NULL, order, false);
   for (n = 0; n < nblocks; n++)
@@ -4851,11 +4852,13 @@ inline_read_section (struct lto_file_decl_data *file_data, const char *data,
 	{
 	  info->inlinable = bp_unpack_value (&bp, 1);
 	  info->fp_expressions = bp_unpack_value (&bp, 1);
+	  info->has_loop = bp_unpack_value (&bp, 1);
 	  if (!lto_stream_offload_p)
 	    info->target_info = streamer_read_uhwi (&ib);
 	}
       else
 	{
+	  bp_unpack_value (&bp, 1);
 	  bp_unpack_value (&bp, 1);
 	  bp_unpack_value (&bp, 1);
 	  if (!lto_stream_offload_p)
@@ -5097,6 +5100,7 @@ ipa_fn_summary_write (void)
 	  bp = bitpack_create (ob->main_stream);
 	  bp_pack_value (&bp, info->inlinable, 1);
 	  bp_pack_value (&bp, info->fp_expressions, 1);
+	  bp_pack_value (&bp, info->has_loop, 1);
 	  streamer_write_bitpack (&bp);
 	  if (!lto_stream_offload_p)
 	    streamer_write_uhwi (ob, info->target_info);

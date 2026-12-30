@@ -221,6 +221,24 @@ calls_back_p (cgraph_node *from, cgraph_node *to)
   return found;
 }
 
+/* With -flto-loop-fusion, is WHAT a routine that is to be inlined wherever
+   it is called, however large the caller or the unit gets by it?  One that
+   has a loop of its own and is within --param max-inline-insns-auto: each
+   call adds no more than that, and a function that only calls such
+   routines is not one itself.  */
+
+static bool
+fusion_routine_p (cgraph_node *what)
+{
+  if (!flag_lto_loop_fusion)
+    return false;
+  ipa_size_summary *size = ipa_size_summaries->get (what);
+  ipa_fn_summary *info = ipa_fn_summaries->get (what);
+  return (size && info && info->has_loop
+	  && size->size <= opt_for_fn (what->decl,
+				       param_max_inline_insns_auto));
+}
+
 /* Return false when inlining edge E would lead to violating
    limits on function unit growth or stack usage growth.
 
@@ -243,6 +261,9 @@ caller_growth_limits (struct cgraph_edge *e)
   int limit = 0;
   HOST_WIDE_INT stack_size_limit = 0, inlined_stack;
   ipa_size_summary *outer_info = ipa_size_summaries->get (to);
+
+  if (fusion_routine_p (what))
+    return true;
 
   /* Look for function e->caller is inlined to.  While doing
      so work out the largest function body on the way.  As
@@ -2411,7 +2432,8 @@ inline_small_functions (void)
       where = edge->caller;
 
       if (overall_size + growth > compute_max_insns (where, min_size)
-	  && !DECL_DISREGARD_INLINE_LIMITS (callee->decl))
+	  && !DECL_DISREGARD_INLINE_LIMITS (callee->decl)
+	  && !fusion_routine_p (callee))
 	{
 	  edge->inline_failed = CIF_INLINE_UNIT_GROWTH_LIMIT;
 	  report_inline_failed_reason (edge);
