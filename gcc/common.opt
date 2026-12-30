@@ -2227,6 +2227,10 @@ fipa-struct-reorg
 Common Ignore
 Does nothing. Preserved for backward compatibility.
 
+flto-loop-fusion
+Common Var(flag_lto_loop_fusion) Init(0)
+With -flto, fuse the loops of routines that are called one after another.
+
 fremap-arrays
 Common Var(flag_remap_arrays) Init(0)
 Lay out heap arrays that are used as arrays of records as records of arrays.

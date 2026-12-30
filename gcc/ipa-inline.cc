@@ -178,6 +178,49 @@ static int overall_size;
 static bool has_nonzero_ipa_profile;
 static profile_count spec_rem;
 
+/* Can FROM come to call TO, itself or through what it calls?  Used with
+   -flto-loop-fusion, where a function is not inlined into a caller that it
+   calls back.  The answers are kept: the question is asked for every edge
+   many times.  */
+
+static bool
+calls_back_p (cgraph_node *from, cgraph_node *to)
+{
+  static hash_map<cgraph_node *, hash_map<cgraph_node *, bool> *> *cache;
+  if (!cache)
+    cache = new hash_map<cgraph_node *, hash_map<cgraph_node *, bool> *>;
+  bool existed;
+  hash_map<cgraph_node *, bool> *&row = cache->get_or_insert (from, &existed);
+  if (!existed)
+    row = new hash_map<cgraph_node *, bool>;
+  if (bool *known = row->get (to))
+    return *known;
+
+  hash_set<cgraph_node *> seen;
+  auto_vec<cgraph_node *> work;
+  work.safe_push (from);
+  bool found = false;
+  while (!found && !work.is_empty () && seen.elements () < 4096)
+    {
+      cgraph_node *n = work.pop ();
+      if (seen.add (n))
+	continue;
+      for (cgraph_edge *e = n->callees; e; e = e->next_callee)
+	{
+	  cgraph_node *c = e->callee->ultimate_alias_target ();
+	  if (c == to)
+	    {
+	      found = true;
+	      break;
+	    }
+	  if (!seen.contains (c))
+	    work.safe_push (c);
+	}
+    }
+  row->put (to, found);
+  return found;
+}
+
 /* Return false when inlining edge E would lead to violating
    limits on function unit growth or stack usage growth.
 
@@ -390,6 +433,31 @@ can_inline_edge_p (struct cgraph_edge *e, bool report,
     {
       e->inline_failed = CIF_BODY_NOT_AVAILABLE;
       inlinable = false;
+    }
+  /* With -flto-loop-fusion, a function that calls its caller back is not
+     inlined into it: the caller would call itself, and would then not be
+     inlined where it is called in a row with others.  */
+  if (flag_lto_loop_fusion && !early && callee != caller
+      && calls_back_p (callee, caller))
+    {
+      e->inline_failed = CIF_RECURSIVE_INLINING;
+      inlinable = false;
+    }
+  /* And a function that is small enough to be inlined where it is called,
+     and is called from several places, is not made too large for that by
+     inlining something into it: a routine that is a loop with a call that
+     is rarely made is to stay a loop.  */
+  if (flag_lto_loop_fusion && !early && inlinable && callee != caller
+      && caller->callers && caller->callers->next_caller)
+    {
+      ipa_size_summary *size = ipa_size_summaries->get (caller);
+      int limit = opt_for_fn (caller->decl, param_max_inline_insns_auto);
+      if (size && size->size <= limit
+	  && size->size + estimate_edge_growth (e) > limit)
+	{
+	  e->inline_failed = CIF_MAX_INLINE_INSNS_AUTO_LIMIT;
+	  inlinable = false;
+	}
     }
   if (!early && (!opt_for_fn (callee->decl, optimize)
 		 || !opt_for_fn (caller->decl, optimize)))
