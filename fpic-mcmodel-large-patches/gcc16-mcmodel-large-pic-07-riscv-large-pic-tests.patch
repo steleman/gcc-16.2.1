@@ -1,0 +1,110 @@
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Subject: [PATCH 7/9] RISC-V: Add tests for the large PIC code model
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.target/riscv/large-pic-1.c: New test.
+	* gcc.target/riscv/large-pic-2.c: New test.
+	* gcc.target/riscv/large-pic-3.c: New test.
+	* gcc.target/riscv/large-pic-4.c: New test.
+
+Assisted-by: Claude Code (Opus 5)
+---
+
+diff -Nrup a/gcc/testsuite/gcc.target/riscv/large-pic-1.c b/gcc/testsuite/gcc.target/riscv/large-pic-1.c
+--- a/gcc/testsuite/gcc.target/riscv/large-pic-1.c	1969-12-31 19:00:00.000000000 -0500
++++ b/gcc/testsuite/gcc.target/riscv/large-pic-1.c	2026-12-25 17:33:52.944786805 -0500
+@@ -0,0 +1,20 @@
++/* Preemptible symbols are reached through a slot in .data.rel.ro, whose
++   displacement from the literal pool entry is a link-time constant.  */
++/* { dg-do compile } */
++/* { dg-require-effective-target fpic } */
++/* { dg-options "-march=rv64gc -mabi=lp64d -mcmodel=large -fPIC -fno-section-anchors" } */
++/* { dg-skip-if "" { *-*-* } { "-O0" "-flto" } } */
++
++extern int ext_var;
++
++int
++f (void)
++{
++  return ext_var;
++}
++
++/* { dg-final { scan-assembler "\\.section\t\\.data\\.rel\\.ro" } } */
++/* { dg-final { scan-assembler "\\.dword\text_var\n" } } */
++/* { dg-final { scan-assembler "\\.dword\t\\.LC\[0-9\]+-\\.\n" } } */
++/* { dg-final { scan-assembler "lla\t\[a-z0-9\]+,\\.LC\[0-9\]+\n" } } */
++/* { dg-final { scan-assembler-not "\tla\t" } } */
+diff -Nrup a/gcc/testsuite/gcc.target/riscv/large-pic-2.c b/gcc/testsuite/gcc.target/riscv/large-pic-2.c
+--- a/gcc/testsuite/gcc.target/riscv/large-pic-2.c	1969-12-31 19:00:00.000000000 -0500
++++ b/gcc/testsuite/gcc.target/riscv/large-pic-2.c	2026-12-25 17:33:52.945059678 -0500
+@@ -0,0 +1,33 @@
++/* Symbols that bind locally are reached with a displacement held in the
++   literal pool, with no slot and no dynamic relocation.  */
++/* { dg-do compile } */
++/* { dg-require-effective-target fpic } */
++/* { dg-options "-march=rv64gc -mabi=lp64d -mcmodel=large -fPIC -fno-section-anchors" } */
++/* { dg-skip-if "" { *-*-* } { "-flto" } } */
++
++static int local_var;
++__attribute__ ((visibility ("hidden"))) int hidden_var;
++
++int *
++f1 (void)
++{
++  return &local_var;
++}
++
++int *
++f2 (void)
++{
++  return &hidden_var;
++}
++
++const char *
++f3 (void)
++{
++  return "string";
++}
++
++/* { dg-final { scan-assembler "\\.dword\tlocal_var-\\.\n" } } */
++/* { dg-final { scan-assembler "\\.dword\thidden_var-\\.\n" } } */
++/* { dg-final { scan-assembler "\\.dword\t\\.LC\[0-9\]+-\\.\n" } } */
++/* { dg-final { scan-assembler-not "\\.data\\.rel\\.ro" } } */
++/* { dg-final { scan-assembler-not "\tla\t" } } */
+diff -Nrup a/gcc/testsuite/gcc.target/riscv/large-pic-3.c b/gcc/testsuite/gcc.target/riscv/large-pic-3.c
+--- a/gcc/testsuite/gcc.target/riscv/large-pic-3.c	1969-12-31 19:00:00.000000000 -0500
++++ b/gcc/testsuite/gcc.target/riscv/large-pic-3.c	2026-12-25 17:33:52.945153132 -0500
+@@ -0,0 +1,21 @@
++/* Calls load their target through the literal pool rather than using a
++   +/-2GiB PC-relative call.  */
++/* { dg-do compile } */
++/* { dg-require-effective-target fpic } */
++/* { dg-options "-march=rv64gc -mabi=lp64d -mcmodel=large -fPIC" } */
++/* { dg-skip-if "" { *-*-* } { "-flto" } } */
++
++extern void ext_func (void);
++static void local_func (void) { }
++
++void
++f (void)
++{
++  ext_func ();
++  local_func ();
++}
++
++/* { dg-final { scan-assembler "\\.dword\text_func\n" } } */
++/* { dg-final { scan-assembler "jalr" } } */
++/* { dg-final { scan-assembler-not "call\t" } } */
++/* { dg-final { scan-assembler-not "@plt" } } */
+diff -Nrup a/gcc/testsuite/gcc.target/riscv/large-pic-4.c b/gcc/testsuite/gcc.target/riscv/large-pic-4.c
+--- a/gcc/testsuite/gcc.target/riscv/large-pic-4.c	1969-12-31 19:00:00.000000000 -0500
++++ b/gcc/testsuite/gcc.target/riscv/large-pic-4.c	2026-12-25 17:33:52.945213842 -0500
+@@ -0,0 +1,7 @@
++/* { dg-do preprocess } */
++/* { dg-require-effective-target fpic } */
++/* { dg-options "-march=rv64gc -mabi=lp64d -mcmodel=large -fPIC" } */
++
++#ifndef __riscv_cmodel_large
++#error __riscv_cmodel_large not defined
++#endif

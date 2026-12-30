@@ -1,0 +1,59 @@
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Subject: [PATCH 6/9] RISC-V: Accept -mcmodel=large with -fpic and -fPIC
+
+Stop reporting sorry for -mcmodel=large with position-independent code on
+RV64, and keep the large code model instead of switching to CM_PIC.
+
+The psABI currently states that the large code model is disallowed with
+PIC, so this is an extension; the resulting objects need no new
+relocations and link with GNU ld and lld.
+
+gcc/ChangeLog:
+
+	* config/riscv/riscv.cc (riscv_option_override): Allow -mcmodel=large
+	with -fpic and -fPIC.
+	* doc/invoke.texi (RISC-V Options): Document -mcmodel=large with
+	position-independent code.
+
+Assisted-by: Claude Code (Opus 5)
+---
+
+diff -Nrup a/gcc/config/riscv/riscv.cc b/gcc/config/riscv/riscv.cc
+--- a/gcc/config/riscv/riscv.cc	2026-12-25 17:33:52.802440403 -0500
++++ b/gcc/config/riscv/riscv.cc	2026-12-25 17:33:52.885440438 -0500
+@@ -12591,11 +12591,7 @@ riscv_option_override (void)
+   if (riscv_cmodel == CM_LARGE && TARGET_EXPLICIT_RELOCS)
+     sorry ("code model %qs with %qs", "large", "-mexplicit-relocs");
+ 
+-  if (riscv_cmodel == CM_LARGE && flag_pic)
+-    sorry ("code model %qs with %qs", "large",
+-	   global_options.x_flag_pic > 1 ? "-fPIC" : "-fpic");
+-
+-  if (flag_pic)
++  if (flag_pic && riscv_cmodel != CM_LARGE)
+     riscv_cmodel = CM_PIC;
+ 
+   /* We need to save the fp with ra for non-leaf functions with no fp and ra
+diff -Nrup a/gcc/doc/invoke.texi b/gcc/doc/invoke.texi
+--- a/gcc/doc/invoke.texi	2026-12-25 17:33:52.693440357 -0500
++++ b/gcc/doc/invoke.texi	2026-12-25 17:33:52.892440441 -0500
+@@ -31347,7 +31347,18 @@ executables or libraries.
+ @opindex mcmodel=large
+ @item -mcmodel=large
+ Generate code for a large code model, which has no restrictions on size or
+-placement of symbols.
++placement of symbols.  This code model is only available for RV64 and is
++incompatible with @option{-mexplicit-relocs}.
++
++Combined with @option{-fpic}, @option{-fPIC}, @option{-fpie} or
++@option{-fPIE}, symbol addresses are not placed in the per-function literal
++pool directly.  Instead the pool holds the link-time constant displacement
++from each entry to either a symbol that binds locally or a slot in
++@code{.data.rel.ro} holding the address of any other symbol, so the code
++needs no dynamic relocations.  Thread-local storage is accessed with the
++usual PC-relative sequences, which limit the distance between the code and
++the global offset table to 2 GiB.  This form of the large code model is not
++part of the RISC-V ELF psABI.
+ 
+ @opindex mexplicit-relocs
+ @opindex mno-explicit-relocs

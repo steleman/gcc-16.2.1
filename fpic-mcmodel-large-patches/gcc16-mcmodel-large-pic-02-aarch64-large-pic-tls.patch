@@ -1,0 +1,189 @@
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Subject: [PATCH 2/9] aarch64: Support initial-exec TLS in the large PIC code model
+
+Initial-exec TLS uses the MOVZ/MOVK form of GOTTPREL,
+R_AARCH64_TLSIE_MOVW_GOTTPREL_G1 and _G0_NC, to build the offset of the
+symbol's GOT entry from the GOT base, and indexes the GOT base with it:
+
+    movz tmp, #:gottprel_g1:sym
+    movk tmp, #:gottprel_g0_nc:sym
+    ldr  tmp, [gp, tmp]
+    mrs  tp, tpidr_el0
+    add  xD, tp, tmp
+
+AAELF64 defines only two chunks here, so the GOT is bounded at 4GB; the
+image is not.  Linkers must not apply IE-to-LE relaxation to these two
+relocations, because the LDR consuming the offset carries no relocation and
+cannot be rewritten.
+
+Local-exec needs no change; its TPREL sequence is relative to the thread
+pointer and never uses ADRP.
+
+General-dynamic and local-dynamic TLS need TLS descriptors or
+__tls_get_addr, whose only specified access sequences are ADRP-based, so
+they are diagnosed with sorry rather than silently reintroducing the
++/-4GB limit.  LLVM diagnoses the same combination.
+
+gcc/ChangeLog:
+
+	* config/aarch64/aarch64-protos.h (enum aarch64_symbol_type): Add
+	SYMBOL_LARGE_PIC_TLSIE.  Document it.
+	* config/aarch64/aarch64.md (UNSPEC_LARGE_PIC_GOTTPREL): New unspec.
+	(aarch64_large_pic_movw_gottprel): New pattern.
+	* config/aarch64/aarch64.cc (aarch64_check_large_pic_tls): New
+	function.
+	(aarch64_load_symref_appropriately): Handle SYMBOL_LARGE_PIC_TLSIE.
+	Diagnose general-dynamic and local-dynamic TLS in the large PIC model.
+	(aarch64_expand_mov_immediate): Handle SYMBOL_LARGE_PIC_TLSIE.
+	(aarch64_classify_tls_symbol): Return SYMBOL_LARGE_PIC_TLSIE for
+	initial-exec in the large PIC model.
+
+Assisted-by: Claude Code (Opus 5)
+---
+
+diff -Nrup a/gcc/config/aarch64/aarch64.cc b/gcc/config/aarch64/aarch64.cc
+--- a/gcc/config/aarch64/aarch64.cc	2026-12-25 17:33:52.524440286 -0500
++++ b/gcc/config/aarch64/aarch64.cc	2026-12-25 17:33:52.597440317 -0500
+@@ -3444,6 +3444,31 @@ aarch64_large_pic_got_base (void)
+   return pic_offset_table_rtx;
+ }
+ 
++/* Diagnose a general-dynamic or local-dynamic TLS access to IMM in the
++   large position-independent code model.  Both need TLS descriptors or
++   __tls_get_addr, whose only defined access sequences are ADRP-based and
++   so limited to +/-4GB.  Emitting them would silently reintroduce the
++   limit the code model exists to remove.  */
++
++static void
++aarch64_check_large_pic_tls (rtx imm)
++{
++  static bool diagnosed = false;
++
++  if (aarch64_cmodel != AARCH64_CMODEL_LARGE_PIC || diagnosed)
++    return;
++
++  diagnosed = true;
++  poly_int64 offset;
++  rtx sym = strip_offset_and_salt (imm, &offset);
++  tree decl = SYMBOL_REF_P (sym) ? SYMBOL_REF_DECL (sym) : NULL_TREE;
++  location_t loc = decl ? DECL_SOURCE_LOCATION (decl) : input_location;
++  sorry_at (loc, "general-dynamic and local-dynamic TLS models are not "
++	    "supported with %<-mcmodel=large%> and %<-f%s%>",
++	    flag_pic > 1 ? "PIC" : "pic");
++  inform (loc, "use %<-ftls-model=initial-exec%> or %<-ftls-model=local-exec%>");
++}
++
+ /* Output the instruction sequence for the aarch64_load_large_pic_prel
+    pattern: OPERANDS[0] is the destination, OPERANDS[1] the symbolic
+    expression and OPERANDS[2] the scratch register.  */
+@@ -3621,7 +3646,25 @@ aarch64_load_symref_appropriately (rtx d
+ 	return;
+       }
+ 
++    case SYMBOL_LARGE_PIC_TLSIE:
++      {
++	gcc_assert (GET_MODE (dest) == DImode && can_create_pseudo_p ());
++	rtx gp = aarch64_large_pic_got_base ();
++	rtx off = gen_reg_rtx (DImode);
++	emit_insn (gen_aarch64_large_pic_movw_gottprel (off, imm));
++	rtx mem = gen_const_mem (DImode, gen_rtx_PLUS (DImode, gp, off));
++	MEM_NOTRAP_P (mem) = 1;
++	rtx tprel = gen_reg_rtx (DImode);
++	emit_insn (gen_rtx_SET (tprel, mem));
++	rtx tp = aarch64_load_tp (NULL);
++	emit_insn (gen_rtx_SET (dest, gen_rtx_PLUS (DImode, tp, tprel)));
++	if (REG_P (dest))
++	  set_unique_reg_note (get_last_insn (), REG_EQUIV, imm);
++	return;
++      }
++
+     case SYMBOL_SMALL_TLSGD:
++      aarch64_check_large_pic_tls (imm);
+       {
+ 	rtx_insn *insns;
+ 	/* The return type of __tls_get_addr is the C pointer type
+@@ -3649,6 +3692,7 @@ aarch64_load_symref_appropriately (rtx d
+       }
+ 
+     case SYMBOL_SMALL_TLSDESC:
++      aarch64_check_large_pic_tls (imm);
+       {
+ 	machine_mode mode = GET_MODE (dest);
+ 	rtx x0 = gen_rtx_REG (mode, R0_REGNUM);
+@@ -6853,6 +6897,7 @@ aarch64_expand_mov_immediate (rtx dest,
+ 	case SYMBOL_TINY_GOT:
+ 	case SYMBOL_TINY_TLSIE:
+ 	case SYMBOL_LARGE_PIC_GOT:
++	case SYMBOL_LARGE_PIC_TLSIE:
+ 	  if (const_offset != 0)
+ 	    {
+ 	      gcc_assert(can_create_pseudo_p ());
+@@ -22213,6 +22258,8 @@ aarch64_classify_tls_symbol (rtx x)
+ 	case AARCH64_CMODEL_TINY:
+ 	case AARCH64_CMODEL_TINY_PIC:
+ 	  return SYMBOL_TINY_TLSIE;
++	case AARCH64_CMODEL_LARGE_PIC:
++	  return SYMBOL_LARGE_PIC_TLSIE;
+ 	default:
+ 	  return SYMBOL_SMALL_TLSIE;
+ 	}
+diff -Nrup a/gcc/config/aarch64/aarch64.md b/gcc/config/aarch64/aarch64.md
+--- a/gcc/config/aarch64/aarch64.md	2026-12-25 17:33:52.526417214 -0500
++++ b/gcc/config/aarch64/aarch64.md	2026-12-25 17:33:52.598440317 -0500
+@@ -268,6 +268,7 @@
+     UNSPEC_GOTTINYTLS
+     UNSPEC_LARGE_PIC_PREL
+     UNSPEC_LARGE_PIC_GOTOFF
++    UNSPEC_LARGE_PIC_GOTTPREL
+     UNSPEC_STP
+     UNSPEC_LDP_FST
+     UNSPEC_LDP_SND
+@@ -8135,6 +8136,18 @@
+    (set_attr "length" "16")]
+ )
+ 
++;; The offset of a TLS symbol's initial-exec GOT entry from the GOT base,
++;; using R_AARCH64_TLSIE_MOVW_GOTTPREL_G1 and _G0_NC.
++(define_insn "aarch64_large_pic_movw_gottprel"
++  [(set (match_operand:DI 0 "register_operand" "=r")
++	(unspec:DI [(match_operand 1 "aarch64_tls_ie_symref" "S")]
++		   UNSPEC_LARGE_PIC_GOTTPREL))]
++  "aarch64_cmodel == AARCH64_CMODEL_LARGE_PIC"
++  "movz\\t%0, #:gottprel_g1:%1\;movk\\t%0, #:gottprel_g0_nc:%1"
++  [(set_attr "type" "multiple")
++   (set_attr "length" "8")]
++)
++
+ (define_insn "tlsie_tiny_<mode>"
+   [(set (match_operand:PTR 0 "register_operand" "=&r")
+ 	(unspec:PTR [(match_operand 1 "aarch64_tls_ie_symref" "S")
+diff -Nrup a/gcc/config/aarch64/aarch64-protos.h b/gcc/config/aarch64/aarch64-protos.h
+--- a/gcc/config/aarch64/aarch64-protos.h	2026-12-25 17:33:52.527071389 -0500
++++ b/gcc/config/aarch64/aarch64-protos.h	2026-12-25 17:33:52.599628247 -0500
+@@ -127,6 +127,18 @@
+    movk tmp, #:gotoff_g0_nc:foo
+    ldr  x0, [gp, tmp]
+ 
++   SYMBOL_LARGE_PIC_TLSIE
++
++   Initial-exec TLS in the large position-independent code model.  The
++   offset of the symbol's GOT entry from the GOT base is built with
++   R_AARCH64_TLSIE_MOVW_GOTTPREL_G1 and _G0_NC:
++
++   movz tmp, #:gottprel_g1:foo
++   movk tmp, #:gottprel_g0_nc:foo
++   ldr  tmp, [gp, tmp]
++   mrs  tp, tpidr_el0
++   add  x0, tp, tmp
++
+    The sequences, and the :gotoff_gN: operator spellings, match those
+    used by LLVM for the same code model, so that objects built by either
+    compiler are interchangeable at link time.
+@@ -148,6 +160,7 @@ enum aarch64_symbol_type
+   SYMBOL_TLSLE48,
+   SYMBOL_LARGE_PIC_PREL,
+   SYMBOL_LARGE_PIC_GOT,
++  SYMBOL_LARGE_PIC_TLSIE,
+   SYMBOL_FORCE_TO_MEM
+ };
+ 

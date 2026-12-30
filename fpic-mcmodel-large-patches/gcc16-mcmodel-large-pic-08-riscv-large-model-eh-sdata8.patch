@@ -1,0 +1,122 @@
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Subject: [PATCH 8/9] RISC-V: Use 8-byte EH pointer encodings in the large code model
+
+ASM_PREFERRED_EH_DATA_FORMAT always selected DW_EH_PE_pcrel|sdata4, so
+FDE pc_begin, personality and LSDA pointers were 32-bit PC-relative even in
+the large code model, which makes no assumptions about the distance between
+code and data.  The other targets with a large code model (AArch64, x86-64)
+use 8-byte encodings there.
+
+This was not only a range limit.  With code placed more than 2GiB from
+.eh_frame, lld rejects the R_RISCV_32_PCREL relocations, but ld.bfd links
+without a diagnostic and produces wrong FDEs: an FDE for a function at
+0xc0023200 decodes as pc=0xffffffffc0023200, so unwinding through that code
+fails at run time.
+
+Use DW_EH_PE_sdata8 for CM_LARGE, both with and without PIC.  The pointers
+are emitted as R_RISCV_ADD64/R_RISCV_SUB64 pairs, which survive linker
+relaxation.  The medlow and medany models are unchanged.
+
+The encoding alone only reaches the personality and LSDA pointers when GCC
+describes frames with .cfi_* directives, which it does whenever the
+assembler supports them: gas builds .eh_frame itself and always encodes an
+FDE's initial location as a 4-byte PC-relative value.  So in the large code
+model, default to -fno-dwarf2-cfi-asm, letting GCC emit .eh_frame with
+8-byte FDE pointers.  An explicit -fdwarf2-cfi-asm is honoured.
+
+Remaining limitation: .eh_frame_hdr's search table uses 32-bit offsets, so
+ld.bfd now reports ".eh_frame_hdr entry overflow" for such layouts instead
+of silently emitting bad unwind data; lld links them and C++ exceptions
+propagate correctly across the gap.
+
+gcc/ChangeLog:
+
+	* config/riscv/riscv.h (ASM_PREFERRED_EH_DATA_FORMAT): Use
+	DW_EH_PE_sdata8 for the large code model.
+	* config/riscv/riscv.cc (riscv_option_override): Default to
+	-fno-dwarf2-cfi-asm for the large code model.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.target/riscv/large-model-eh-1.c: New test.
+	* gcc.target/riscv/large-model-eh-2.c: New test.
+
+Assisted-by: Claude Code (Opus 5)
+---
+
+diff -Nrup a/gcc/config/riscv/riscv.cc b/gcc/config/riscv/riscv.cc
+--- a/gcc/config/riscv/riscv.cc	2026-12-25 17:33:52.885440438 -0500
++++ b/gcc/config/riscv/riscv.cc	2026-12-25 17:33:52.992440484 -0500
+@@ -12594,6 +12594,14 @@ riscv_option_override (void)
+   if (flag_pic && riscv_cmodel != CM_LARGE)
+     riscv_cmodel = CM_PIC;
+ 
++  /* The large code model uses 8-byte PC-relative pointers in exception
++     handling data (see ASM_PREFERRED_EH_DATA_FORMAT).  The assembler
++     always encodes an FDE's initial location with 4 bytes when it builds
++     .eh_frame from .cfi_* directives, so emit .eh_frame directly unless
++     the user asked for the directives.  */
++  if (riscv_cmodel == CM_LARGE && !OPTION_SET_P (flag_dwarf2_cfi_asm))
++    flag_dwarf2_cfi_asm = 0;
++
+   /* We need to save the fp with ra for non-leaf functions with no fp and ra
+      for leaf functions while no-omit-frame-pointer with
+      omit-leaf-frame-pointer.  The x_flag_omit_frame_pointer has the first
+diff -Nrup a/gcc/config/riscv/riscv.h b/gcc/config/riscv/riscv.h
+--- a/gcc/config/riscv/riscv.h	2026-10-29 16:34:12.000000000 -0400
++++ b/gcc/config/riscv/riscv.h	2026-12-25 17:33:52.994168809 -0500
+@@ -1220,8 +1220,12 @@ extern bool need_shadow_stack_push_pop_p
+ #define BYTES_PER_RISCV_VECTOR (poly_uint16 (riscv_vector_chunks * riscv_bytes_per_vector_chunk))
+ #endif
+ 
++/* The large code model makes no assumptions about the distance between
++   code and data, so exception handling data needs 8-byte PC-relative
++   encodings there, as on the other targets with a large code model.  */
+ #define ASM_PREFERRED_EH_DATA_FORMAT(CODE,GLOBAL) \
+-  (((GLOBAL) ? DW_EH_PE_indirect : 0) | DW_EH_PE_pcrel | DW_EH_PE_sdata4)
++  (((GLOBAL) ? DW_EH_PE_indirect : 0) | DW_EH_PE_pcrel \
++   | (riscv_cmodel == CM_LARGE ? DW_EH_PE_sdata8 : DW_EH_PE_sdata4))
+ 
+ #define XLEN_SPEC \
+   "%{march=rv32*:32}" \
+diff -Nrup a/gcc/testsuite/gcc.target/riscv/large-model-eh-1.c b/gcc/testsuite/gcc.target/riscv/large-model-eh-1.c
+--- a/gcc/testsuite/gcc.target/riscv/large-model-eh-1.c	1969-12-31 19:00:00.000000000 -0500
++++ b/gcc/testsuite/gcc.target/riscv/large-model-eh-1.c	2026-12-25 17:33:52.994431094 -0500
+@@ -0,0 +1,17 @@
++/* The large code model makes no assumptions about the distance between code
++   and data, so FDE and LSDA pointers use 8-byte PC-relative encodings.  */
++/* { dg-do compile } */
++/* { dg-options "-march=rv64gc -mabi=lp64d -mcmodel=large -fno-pie -fasynchronous-unwind-tables -fexceptions" } */
++/* { dg-skip-if "" { *-*-* } { "-flto" } } */
++
++extern void g (void);
++
++void
++f (void)
++{
++  g ();
++}
++
++/* { dg-final { scan-assembler "\\.8byte\t\\.LFB\[0-9\]+-\\." } } */
++/* { dg-final { scan-assembler-not "\\.4byte\t\\.LFB\[0-9\]+-\\." } } */
++/* { dg-final { scan-assembler-not "\\.cfi_startproc" } } */
+diff -Nrup a/gcc/testsuite/gcc.target/riscv/large-model-eh-2.c b/gcc/testsuite/gcc.target/riscv/large-model-eh-2.c
+--- a/gcc/testsuite/gcc.target/riscv/large-model-eh-2.c	1969-12-31 19:00:00.000000000 -0500
++++ b/gcc/testsuite/gcc.target/riscv/large-model-eh-2.c	2026-12-25 17:33:52.994511238 -0500
+@@ -0,0 +1,16 @@
++/* As large-model-eh-1.c, with position-independent code.  */
++/* { dg-do compile } */
++/* { dg-require-effective-target fpic } */
++/* { dg-options "-march=rv64gc -mabi=lp64d -mcmodel=large -fPIC -fasynchronous-unwind-tables -fexceptions" } */
++/* { dg-skip-if "" { *-*-* } { "-flto" } } */
++
++extern void g (void);
++
++void
++f (void)
++{
++  g ();
++}
++
++/* { dg-final { scan-assembler "\\.8byte\t\\.LFB\[0-9\]+-\\." } } */
++/* { dg-final { scan-assembler-not "\\.4byte\t\\.LFB\[0-9\]+-\\." } } */

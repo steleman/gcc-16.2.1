@@ -1,0 +1,4 @@
+FROM registry.fedoraproject.org/fedora:44
+COPY gcc.spec /tmp/gcc.spec
+RUN dnf -y install rpm-build dnf-plugins-core rpmdevtools && \
+    dnf -y builddep /tmp/gcc.spec && dnf clean all

@@ -1,0 +1,57 @@
+# GCC 16.2.1 with the large position-independent code model
+
+This is GCC 16.2.1 as packaged for Fedora 44 (`gcc-16.2.1-3.fc44`, the GCC 16
+release branch as of 2026-10-29), with support for position-independent code
+in the large code model, `-mcmodel=large -fPIC`, on AArch64 and RISC-V64.
+
+The work was done by Stefan Teleman in collaboration with Claude Fable 5.2
+(Anthropic). It is research and prototype work on a fork. None of it has been
+proposed to the GCC project.
+
+## Branches
+
+| Branch | Contents |
+|---|---|
+| `main` | The source that the RPMs are built from: the tarball, Fedora's patches, and the nine patches of the large code model series. |
+| `loop-work` | `main` plus seven patches for loop optimizations: array remapping, loop fusion at link time, loop unfolding and three supporting options. Not in the RPMs. |
+| `research-docs` | The documents (LaTeX and PDF) that describe the loop work in GCC and LLVM. No source. |
+
+## How `main` is built up
+
+1. `GCC 16.2.1 initial commit.` The contents of `gcc-16.2.1-20261029.tar.xz`, unmodified.
+2. `Apply Fedora 44 patches.` The patches that the Fedora package applies to the GCC tree.
+3. Nine commits, one for each patch of the series, in order.
+4. The series as patch files in `fpic-mcmodel-large-patches/`, and the packaging files in `rpm/`.
+
+## The large code model series
+
+| Patch | Subject |
+|---|---|
+| 01 | aarch64: Implement the large position-independent code model |
+| 02 | aarch64: Support initial-exec TLS in the large PIC code model |
+| 03 | aarch64: Accept `-mcmodel=large` with `-fpic` and `-fPIC` |
+| 04 | aarch64: Add tests for the large PIC code model |
+| 05 | RISC-V: Implement a position-independent large code model |
+| 06 | RISC-V: Accept `-mcmodel=large` with `-fpic` and `-fPIC` |
+| 07 | RISC-V: Add tests for the large PIC code model |
+| 08 | RISC-V: Use 8-byte EH pointer encodings in the large code model |
+| 09 | libgcc: Binary search 64-bit `.eh_frame_hdr` tables |
+
+The code sequences and relocations are those of the LLVM implementation, so
+that objects from the two compilers link together. They are not part of a
+ratified ABI. Assembling and linking the output needs an assembler and a
+linker that implement the same sequences:
+
+- Binutils: https://github.com/steleman/binutils-2.46.1
+- LLVM, Clang and lld: https://github.com/steleman/llvm-23.1.8
+
+## Packages
+
+`rpm/` holds the Fedora 44 spec file with the series added and the files
+used to build the packages natively under emulation in a container; see
+`rpm/README.md`.
+
+- aarch64: built, release `16.2.1-3.fc44.lpic1`.
+- riscv64: the build is running at the time of writing (30 December 2026),
+  release `16.2.1-3.fc44.lpic1.nolto`. This file will be updated when it is
+  done.

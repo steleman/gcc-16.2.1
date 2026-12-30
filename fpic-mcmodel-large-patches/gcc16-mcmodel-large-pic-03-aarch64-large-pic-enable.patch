@@ -1,0 +1,73 @@
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Subject: [PATCH 3/9] aarch64: Accept -mcmodel=large with -fpic and -fPIC
+
+Select AARCH64_CMODEL_LARGE_PIC for -mcmodel=large combined with -fpic,
+-fPIC, -fpie or -fPIE on ELF targets, instead of reporting sorry.  PE-COFF
+keeps the existing diagnostic, and ILP32 is still rejected.
+
+The generated code needs assembler support for the :gotoff_g3:,
+:gotoff_g2_nc:, :gotoff_g1_nc: and :gotoff_g0_nc: operators and linker
+support for R_AARCH64_MOVW_GOTOFF_G*, R_AARCH64_MOVW_PREL_G* and
+R_AARCH64_TLSIE_MOVW_GOTTPREL_G1/_G0_NC.
+
+gcc/ChangeLog:
+
+	* config/aarch64/aarch64.cc (initialize_aarch64_code_model): Select
+	AARCH64_CMODEL_LARGE_PIC for -mcmodel=large with -fpic or -fPIC.
+	* doc/invoke.texi (AArch64 Options): Document -mcmodel=large with
+	position-independent code.
+
+Assisted-by: Claude Code (Opus 5)
+---
+
+diff -Nrup a/gcc/config/aarch64/aarch64.cc b/gcc/config/aarch64/aarch64.cc
+--- a/gcc/config/aarch64/aarch64.cc	2026-12-25 17:33:52.597440317 -0500
++++ b/gcc/config/aarch64/aarch64.cc	2026-12-25 17:33:52.686440354 -0500
+@@ -20349,11 +20349,16 @@ initialize_aarch64_code_model (struct gc
+ 	}
+       break;
+     case AARCH64_CMODEL_LARGE:
+-      if (opts->x_flag_pic)
+-	sorry ("code model %qs with %<-f%s%>", "large",
+-	       opts->x_flag_pic > 1 ? "PIC" : "pic");
+       if (opts->x_aarch64_abi == AARCH64_ABI_ILP32)
+ 	sorry ("code model %qs not supported in ilp32 mode", "large");
++      else if (opts->x_flag_pic)
++	{
++	  if (TARGET_PECOFF)
++	    sorry ("code model %qs with %<-f%s%>", "large",
++		   opts->x_flag_pic > 1 ? "PIC" : "pic");
++	  else
++	    aarch64_cmodel = AARCH64_CMODEL_LARGE_PIC;
++	}
+       break;
+     case AARCH64_CMODEL_TINY_PIC:
+     case AARCH64_CMODEL_SMALL_PIC:
+diff -Nrup a/gcc/doc/invoke.texi b/gcc/doc/invoke.texi
+--- a/gcc/doc/invoke.texi	2026-10-29 16:34:12.000000000 -0400
++++ b/gcc/doc/invoke.texi	2026-12-25 17:33:52.693440357 -0500
+@@ -21288,9 +21288,21 @@ dynamically linked.  This is the default
+ @opindex mcmodel=large
+ @item -mcmodel=large
+ Generate code for the large code model.  This makes no assumptions about
+-addresses and sizes of sections.  Programs can be statically linked only.  The
+-@option{-mcmodel=large} option is incompatible with @option{-mabi=ilp32},
+-@option{-fpic} and @option{-fPIC}.
++addresses and sizes of sections.  The @option{-mcmodel=large} option is
++incompatible with @option{-mabi=ilp32}.
++
++Combined with @option{-fpic}, @option{-fPIC}, @option{-fpie} or
++@option{-fPIE}, the large code model makes no assumptions about the
++distance between code, data and the global offset table either.  Symbols
++that bind locally are addressed with a 64-bit PC-relative displacement built
++from @code{R_AARCH64_MOVW_PREL_G*} relocations, and other symbols are loaded
++from the global offset table using a 64-bit offset built from
++@code{R_AARCH64_MOVW_GOTOFF_G*} relocations.  Initial-exec TLS uses
++@code{R_AARCH64_TLSIE_MOVW_GOTTPREL_G1} and @code{_G0_NC}, which limits the
++global offset table to 4GB.  The general-dynamic and local-dynamic TLS models
++are not supported.  The code sequences are the same as those used by other
++compilers implementing this code model, but are not specified by the AArch64
++ELF ABI, and require assembler and linker support for these relocations.
+ 
+ @item -mtp=@var{name}
+ @opindex mtp

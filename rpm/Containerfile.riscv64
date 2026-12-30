@@ -1,0 +1,13 @@
+# Stage 1 (x86_64): populate a Fedora 44 riscv64 root from the Fedora RISC-V koji dist repo.
+FROM --platform=linux/amd64 registry.fedoraproject.org/fedora:41 AS boot
+RUN printf '[f44-riscv]\nname=Fedora 44 riscv64 (riscv-koji dist repo)\nbaseurl=https://riscv-koji.fedoraproject.org/repos-dist/f44/latest/riscv64/\nenabled=1\ngpgcheck=0\n' > /tmp/f44-riscv.repo && \
+    mkdir -p /rootfs/etc/yum.repos.d && cp /tmp/f44-riscv.repo /rootfs/etc/yum.repos.d/ && \
+    dnf -y --installroot=/rootfs --forcearch=riscv64 --releasever=44 \
+        --setopt=reposdir=/rootfs/etc/yum.repos.d --setopt=install_weak_deps=False \
+        install fedora-release-container dnf5 rpm-build dnf5-plugins rpmdevtools bash coreutils glibc-minimal-langpack && \
+    rm -f /rootfs/etc/yum.repos.d/fedora*.repo && dnf --installroot=/rootfs clean all
+# Stage 2 (riscv64, emulated)
+FROM scratch
+COPY --from=boot /rootfs /
+COPY gcc.spec /tmp/gcc.spec
+RUN dnf -y builddep /tmp/gcc.spec && dnf clean all

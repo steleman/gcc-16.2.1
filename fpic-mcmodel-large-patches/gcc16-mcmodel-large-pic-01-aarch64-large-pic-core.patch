@@ -1,0 +1,432 @@
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Subject: [PATCH 1/9] aarch64: Implement the large position-independent code model
+
+The large code model is currently rejected with -fpic/-fPIC.  Implement
+it, using the same code sequences and relocations as LLVM, so that objects
+built by either compiler can be linked together.
+
+AAELF64 allocates R_AARCH64_MOVW_GOTOFF_G0..G3 but defines no large PIC
+code model, and in particular no way to obtain the GOT base with more than
++/-4GB of range.  The GOT base is therefore computed PC-relatively from an
+ADR plus a 64-bit displacement built from four R_AARCH64_MOVW_PREL_G*
+chunks, like the x86-64 large PIC model:
+
+  .Lpc:
+    adr  xD, .Lpc
+    movz tmp, #:prel_g3:_GLOBAL_OFFSET_TABLE_+4
+    movk tmp, #:prel_g2_nc:_GLOBAL_OFFSET_TABLE_+8
+    movk tmp, #:prel_g1_nc:_GLOBAL_OFFSET_TABLE_+12
+    movk tmp, #:prel_g0_nc:_GLOBAL_OFFSET_TABLE_+16
+    add  xD, xD, tmp
+
+Each MOVW_PREL chunk resolves as S + A - P against its own instruction, so
+the addends compensate for each chunk's distance from the ADR.  The six
+instructions are one insn with a scratch register.
+
+- Preemptible symbols are loaded from the GOT, indexed by a 64-bit GOT
+  offset built with :gotoff_g3:, :gotoff_g2_nc:, :gotoff_g1_nc: and
+  :gotoff_g0_nc: (R_AARCH64_MOVW_GOTOFF_G3/G2_NC/G1_NC/G0_NC).  The GOT
+  base lives in the pseudo PIC register and is computed once per function
+  on the entry edge (TARGET_INIT_PIC_REG), as i386 does for its large PIC
+  model.
+- Symbols that bind locally, labels, jump tables and string constants use
+  the PC-relative sequence directly, which also absorbs any offset.
+- Non-symbolic constants stay in per-function literal pools, as in the
+  non-PIC large model; symbolic constants are never forced into them.
+- Calls are unchanged: BL/B with R_AARCH64_CALL26 is range-extended by the
+  linker.
+- Exception tables already use 8-byte PC-relative encodings in the large
+  model.
+
+This patch adds the code model but does not yet select it; see the third
+patch in the series.
+
+gcc/ChangeLog:
+
+	* config/aarch64/aarch64-opts.h (enum aarch64_code_model): Add
+	AARCH64_CMODEL_LARGE_PIC.
+	* config/aarch64/aarch64-protos.h (enum aarch64_symbol_type): Add
+	SYMBOL_LARGE_PIC_PREL and SYMBOL_LARGE_PIC_GOT.  Document them.
+	(aarch64_output_large_pic_prel): Declare.
+	* config/aarch64/aarch64.md (UNSPEC_LARGE_PIC_PREL)
+	(UNSPEC_LARGE_PIC_GOTOFF): New unspecs.
+	(aarch64_load_large_pic_prel, aarch64_large_pic_movw_gotoff): New
+	patterns.
+	* config/aarch64/aarch64.cc (aarch64_large_pic_got_base): New function.
+	(aarch64_output_large_pic_prel): Likewise.
+	(aarch64_load_symref_appropriately): Handle SYMBOL_LARGE_PIC_PREL and
+	SYMBOL_LARGE_PIC_GOT.
+	(aarch64_expand_mov_immediate): Likewise.
+	(aarch64_can_use_per_function_literal_pools_p): Return true for
+	AARCH64_CMODEL_LARGE_PIC.
+	(aarch64_rtx_costs): Cost symbol references in the large PIC model.
+	(initialize_aarch64_code_model): Handle AARCH64_CMODEL_LARGE_PIC.
+	(aarch64_classify_symbol): Classify symbols and labels for
+	AARCH64_CMODEL_LARGE_PIC.
+	(aarch64_use_pseudo_pic_reg): Return true for AARCH64_CMODEL_LARGE_PIC.
+	(aarch64_init_pic_reg): New function.
+	(TARGET_INIT_PIC_REG): Define.
+	* config/aarch64/aarch64-c.cc (aarch64_update_cpp_builtins): Define
+	__AARCH64_CMODEL_LARGE__ for AARCH64_CMODEL_LARGE_PIC.
+
+Assisted-by: Claude Code (Opus 5)
+---
+
+diff -Nrup a/gcc/config/aarch64/aarch64.cc b/gcc/config/aarch64/aarch64.cc
+--- a/gcc/config/aarch64/aarch64.cc	2026-10-29 16:34:12.000000000 -0400
++++ b/gcc/config/aarch64/aarch64.cc	2026-12-25 17:33:52.524440286 -0500
+@@ -3425,6 +3425,54 @@ tls_symbolic_operand_type (rtx addr)
+    add  t0, t0, #:tprel_lo12_nc:imm
+ */
+ 
++/* Return the register holding the GOT base in the large
++   position-independent code model.  The register is initialized once per
++   function, on entry, by aarch64_init_pic_reg.  */
++
++static rtx
++aarch64_large_pic_got_base (void)
++{
++  gcc_assert (aarch64_cmodel == AARCH64_CMODEL_LARGE_PIC);
++
++  /* pic_offset_table_rtx can be NULL before RTL expansion, when IVOPTs
++     expands addresses only to compute their costs.  Any register will do
++     for that.  */
++  if (pic_offset_table_rtx == NULL_RTX)
++    return gen_reg_rtx (Pmode);
++
++  crtl->uses_pic_offset_table = 1;
++  return pic_offset_table_rtx;
++}
++
++/* Output the instruction sequence for the aarch64_load_large_pic_prel
++   pattern: OPERANDS[0] is the destination, OPERANDS[1] the symbolic
++   expression and OPERANDS[2] the scratch register.  */
++
++const char *
++aarch64_output_large_pic_prel (rtx *operands)
++{
++  static const char *const chunk[] = {
++    "movz\t%2, #:prel_g3:%3",
++    "movk\t%2, #:prel_g2_nc:%3",
++    "movk\t%2, #:prel_g1_nc:%3",
++    "movk\t%2, #:prel_g0_nc:%3"
++  };
++  rtx ops[4] = { operands[0], operands[1], operands[2], NULL_RTX };
++
++  gcc_assert (REGNO (operands[0]) != REGNO (operands[2]));
++
++  output_asm_insn ("adr\t%0, .", ops);
++  for (int i = 0; i < 4; i++)
++    {
++      /* R_AARCH64_MOVW_PREL_G* resolves against the address of the MOVZ or
++	 MOVK it relocates, so compensate for its distance from the ADR.  */
++      ops[3] = plus_constant (Pmode, operands[1], 4 * (i + 1));
++      output_asm_insn (chunk[i], ops);
++    }
++  output_asm_insn ("add\t%0, %0, %2", ops);
++  return "";
++}
++
+ static void
+ aarch64_load_symref_appropriately (rtx dest, rtx imm,
+ 				   enum aarch64_symbol_type type)
+@@ -3553,6 +3601,26 @@ aarch64_load_symref_appropriately (rtx d
+       emit_insn (gen_rtx_SET (dest, imm));
+       return;
+ 
++    case SYMBOL_LARGE_PIC_PREL:
++      {
++	gcc_assert (GET_MODE (dest) == DImode && can_create_pseudo_p ());
++	emit_insn (gen_aarch64_load_large_pic_prel (dest, imm));
++	return;
++      }
++
++    case SYMBOL_LARGE_PIC_GOT:
++      {
++	/* The GOT base is a pseudo, so this cannot be used after reload.  */
++	gcc_assert (GET_MODE (dest) == DImode && can_create_pseudo_p ());
++	rtx gp = aarch64_large_pic_got_base ();
++	rtx off = gen_reg_rtx (DImode);
++	emit_insn (gen_aarch64_large_pic_movw_gotoff (off, imm));
++	rtx mem = gen_const_mem (DImode, gen_rtx_PLUS (DImode, gp, off));
++	MEM_NOTRAP_P (mem) = 1;
++	emit_insn (gen_rtx_SET (dest, mem));
++	return;
++      }
++
+     case SYMBOL_SMALL_TLSGD:
+       {
+ 	rtx_insn *insns;
+@@ -6784,6 +6852,7 @@ aarch64_expand_mov_immediate (rtx dest,
+ 	case SYMBOL_SMALL_GOT_4G:
+ 	case SYMBOL_TINY_GOT:
+ 	case SYMBOL_TINY_TLSIE:
++	case SYMBOL_LARGE_PIC_GOT:
+ 	  if (const_offset != 0)
+ 	    {
+ 	      gcc_assert(can_create_pseudo_p ());
+@@ -6800,6 +6869,7 @@ aarch64_expand_mov_immediate (rtx dest,
+ 	case SYMBOL_TLSLE24:
+ 	case SYMBOL_TLSLE32:
+ 	case SYMBOL_TLSLE48:
++	case SYMBOL_LARGE_PIC_PREL:
+ 	  aarch64_load_symref_appropriately (dest, imm, sty);
+ 	  return;
+ 
+@@ -14319,7 +14389,8 @@ static inline bool
+ aarch64_can_use_per_function_literal_pools_p (void)
+ {
+   return (aarch64_pcrelative_literal_loads
+-	  || aarch64_cmodel == AARCH64_CMODEL_LARGE);
++	  || aarch64_cmodel == AARCH64_CMODEL_LARGE
++	  || aarch64_cmodel == AARCH64_CMODEL_LARGE_PIC);
+ }
+ 
+ static bool
+@@ -16110,6 +16181,14 @@ cost_plus:
+ 	  if (speed)
+ 	    *cost += extra_cost->ldst.load;
+ 	}
++      else if (aarch64_cmodel == AARCH64_CMODEL_LARGE_PIC)
++	{
++	  /* ADR, MOVZ, three MOVKs and ADD, or four MOVZ/MOVKs indexing the
++	     GOT base.  */
++	  *cost += COSTS_N_INSNS (4);
++	  if (speed)
++	    *cost += 2 * extra_cost->alu.arith;
++	}
+       else if (aarch64_cmodel == AARCH64_CMODEL_SMALL
+ 	       || aarch64_cmodel == AARCH64_CMODEL_SMALL_PIC)
+ 	{
+@@ -20234,6 +20313,7 @@ initialize_aarch64_code_model (struct gc
+     case AARCH64_CMODEL_TINY_PIC:
+     case AARCH64_CMODEL_SMALL_PIC:
+     case AARCH64_CMODEL_SMALL_SPIC:
++    case AARCH64_CMODEL_LARGE_PIC:
+       gcc_unreachable ();
+     }
+ }
+@@ -22173,6 +22253,9 @@ aarch64_classify_symbol (rtx x, HOST_WID
+ 	case AARCH64_CMODEL_LARGE:
+ 	  return SYMBOL_FORCE_TO_MEM;
+ 
++	case AARCH64_CMODEL_LARGE_PIC:
++	  return SYMBOL_LARGE_PIC_PREL;
++
+ 	case AARCH64_CMODEL_TINY_PIC:
+ 	case AARCH64_CMODEL_TINY:
+ 	  return SYMBOL_TINY_ABSOLUTE;
+@@ -22244,6 +22327,26 @@ aarch64_classify_symbol (rtx x, HOST_WID
+ 	  else
+ 	    return SYMBOL_FORCE_TO_MEM;
+ 
++	case AARCH64_CMODEL_LARGE_PIC:
++	  /* Preemptible symbols go through the GOT, as in the small PIC
++	     models.  */
++	  if (!aarch64_symbol_binds_local_p (x))
++	    return SYMBOL_LARGE_PIC_GOT;
++
++	  /* Constant pool entries are emitted in per-function literal pools,
++	     so they are always within reach of the function referring to
++	     them, exactly as in the non-PIC large model.  The pools contain
++	     no relocations, since symbolic constants are never forced to
++	     memory in this model.  */
++	  if (CONSTANT_POOL_ADDRESS_P (x))
++	    return (aarch64_pcrelative_literal_loads
++		    ? SYMBOL_TINY_ABSOLUTE : SYMBOL_SMALL_ABSOLUTE);
++
++	  /* Everything else binds locally and is addressed with a full
++	     64-bit PC-relative displacement, which also absorbs any
++	     offset.  */
++	  return SYMBOL_LARGE_PIC_PREL;
++
+ 	default:
+ 	  gcc_unreachable ();
+ 	}
+@@ -30293,7 +30396,30 @@ aarch64_empty_mask_is_expensive (unsigne
+ bool
+ aarch64_use_pseudo_pic_reg (void)
+ {
+-  return aarch64_cmodel == AARCH64_CMODEL_SMALL_SPIC;
++  return (aarch64_cmodel == AARCH64_CMODEL_SMALL_SPIC
++	  || aarch64_cmodel == AARCH64_CMODEL_LARGE_PIC);
++}
++
++/* Implement TARGET_INIT_PIC_REG.  In the large position-independent code
++   model, compute the GOT base once on function entry rather than at every
++   GOT access; the computation takes six instructions.  */
++
++static void
++aarch64_init_pic_reg (void)
++{
++  if (aarch64_cmodel != AARCH64_CMODEL_LARGE_PIC
++      || !crtl->uses_pic_offset_table
++      || pic_offset_table_rtx == NULL_RTX)
++    return;
++
++  start_sequence ();
++  rtx got = gen_rtx_SYMBOL_REF (Pmode, "_GLOBAL_OFFSET_TABLE_");
++  emit_insn (gen_aarch64_load_large_pic_prel (pic_offset_table_rtx, got));
++  rtx_insn *seq = end_sequence ();
++
++  edge entry_edge = single_succ_edge (ENTRY_BLOCK_PTR_FOR_FN (cfun));
++  insert_insn_on_edge (seq, entry_edge);
++  commit_one_edge_insertion (entry_edge);
+ }
+ 
+ /* Implement TARGET_UNSPEC_MAY_TRAP_P.  */
+@@ -33943,6 +34069,9 @@ aarch64_libgcc_floating_mode_supported_p
+ #undef TARGET_USE_PSEUDO_PIC_REG
+ #define TARGET_USE_PSEUDO_PIC_REG aarch64_use_pseudo_pic_reg
+ 
++#undef TARGET_INIT_PIC_REG
++#define TARGET_INIT_PIC_REG aarch64_init_pic_reg
++
+ #undef TARGET_PRINT_OPERAND
+ #define TARGET_PRINT_OPERAND aarch64_print_operand
+ 
+diff -Nrup a/gcc/config/aarch64/aarch64-c.cc b/gcc/config/aarch64/aarch64-c.cc
+--- a/gcc/config/aarch64/aarch64-c.cc	2026-10-29 16:34:12.000000000 -0400
++++ b/gcc/config/aarch64/aarch64-c.cc	2026-12-25 17:33:52.525823425 -0500
+@@ -189,6 +189,7 @@ aarch64_update_cpp_builtins (cpp_reader
+ 	builtin_define ("__AARCH64_CMODEL_SMALL__");
+ 	break;
+       case AARCH64_CMODEL_LARGE:
++      case AARCH64_CMODEL_LARGE_PIC:
+ 	builtin_define ("__AARCH64_CMODEL_LARGE__");
+ 	break;
+       default:
+diff -Nrup a/gcc/config/aarch64/aarch64.md b/gcc/config/aarch64/aarch64.md
+--- a/gcc/config/aarch64/aarch64.md	2026-10-29 16:34:12.000000000 -0400
++++ b/gcc/config/aarch64/aarch64.md	2026-12-25 17:33:52.526417214 -0500
+@@ -266,6 +266,8 @@
+     UNSPEC_GOTSMALLTLS
+     UNSPEC_GOTTINYPIC
+     UNSPEC_GOTTINYTLS
++    UNSPEC_LARGE_PIC_PREL
++    UNSPEC_LARGE_PIC_GOTOFF
+     UNSPEC_STP
+     UNSPEC_LDP_FST
+     UNSPEC_LDP_SND
+@@ -8101,6 +8103,38 @@
+    (set_attr "length" "8")]
+ )
+ 
++;; Large position-independent code model.
++
++;; Materialize the address of a non-preemptible symbol, or of
++;; _GLOBAL_OFFSET_TABLE_, as a full 64-bit PC-relative displacement from
++;; an ADR.  The six instructions must be emitted as one unit: each
++;; R_AARCH64_MOVW_PREL_G* chunk carries an addend equal to its distance
++;; from the ADR.  Operand 2 is the scratch holding the displacement.
++(define_insn "aarch64_load_large_pic_prel"
++  [(set (match_operand:DI 0 "register_operand" "=r")
++	(unspec:DI [(match_operand:DI 1 "aarch64_valid_symref" "S")]
++		   UNSPEC_LARGE_PIC_PREL))
++   (clobber (match_scratch:DI 2 "=r"))]
++  "aarch64_cmodel == AARCH64_CMODEL_LARGE_PIC"
++  {
++    return aarch64_output_large_pic_prel (operands);
++  }
++  [(set_attr "type" "multiple")
++   (set_attr "length" "24")]
++)
++
++;; The offset of a symbol's GOT entry from the GOT base, as a MOVZ/MOVK
++;; sequence of R_AARCH64_MOVW_GOTOFF_G* relocations.
++(define_insn "aarch64_large_pic_movw_gotoff"
++  [(set (match_operand:DI 0 "register_operand" "=r")
++	(unspec:DI [(match_operand:DI 1 "aarch64_valid_symref" "S")]
++		   UNSPEC_LARGE_PIC_GOTOFF))]
++  "aarch64_cmodel == AARCH64_CMODEL_LARGE_PIC"
++  "movz\\t%0, #:gotoff_g3:%1\;movk\\t%0, #:gotoff_g2_nc:%1\;movk\\t%0, #:gotoff_g1_nc:%1\;movk\\t%0, #:gotoff_g0_nc:%1"
++  [(set_attr "type" "multiple")
++   (set_attr "length" "16")]
++)
++
+ (define_insn "tlsie_tiny_<mode>"
+   [(set (match_operand:PTR 0 "register_operand" "=&r")
+ 	(unspec:PTR [(match_operand 1 "aarch64_tls_ie_symref" "S")
+diff -Nrup a/gcc/config/aarch64/aarch64-opts.h b/gcc/config/aarch64/aarch64-opts.h
+--- a/gcc/config/aarch64/aarch64-opts.h	2026-10-29 16:34:12.000000000 -0400
++++ b/gcc/config/aarch64/aarch64-opts.h	2026-12-25 17:33:52.526950014 -0500
+@@ -79,9 +79,12 @@ enum aarch64_code_model {
+   /* -fpic for small memory model.
+      GOT size to 28KiB (4K*8-4K) or 3580 entries.  */
+   AARCH64_CMODEL_SMALL_SPIC,
+-  /* No assumptions about addresses of code and data.
+-     The PIC variant is not yet implemented.  */
+-  AARCH64_CMODEL_LARGE
++  /* No assumptions about addresses of code and data.  */
++  AARCH64_CMODEL_LARGE,
++  /* -fpic/-fPIC for the large memory model.  No assumptions about
++     addresses of code, data and GOT.  Symbols are addressed with full
++     64-bit PC-relative and GOT-relative MOVZ/MOVK sequences.  */
++  AARCH64_CMODEL_LARGE_PIC
+ };
+ 
+ /* The register to use as a thread pointer for TLS accesses.
+diff -Nrup a/gcc/config/aarch64/aarch64-protos.h b/gcc/config/aarch64/aarch64-protos.h
+--- a/gcc/config/aarch64/aarch64-protos.h	2026-10-29 16:34:12.000000000 -0400
++++ b/gcc/config/aarch64/aarch64-protos.h	2026-12-25 17:33:52.527071389 -0500
+@@ -93,6 +93,43 @@
+    constant pool.  All variable addresses are spilled into constant
+    pools.  The constant pools themselves are addressed using PC
+    relative accesses.  This only works for the large code model.
++
++   SYMBOL_LARGE_PIC_PREL
++
++   Generate symbol accesses for non-preemptible symbols in the large
++   position-independent code model as a full 64-bit PC-relative
++   displacement.  To compute the address of symbol foo, we generate:
++
++   .Lpc:
++   adr  x0, .Lpc
++   movz tmp, #:prel_g3:foo+4
++   movk tmp, #:prel_g2_nc:foo+8
++   movk tmp, #:prel_g1_nc:foo+12
++   movk tmp, #:prel_g0_nc:foo+16
++   add  x0, x0, tmp
++
++   R_AARCH64_MOVW_PREL_G* resolve as S + A - P against the address P of
++   the instruction being relocated, so each chunk carries an addend equal
++   to its own distance from the ADR; every chunk is then a slice of the
++   same value, foo - .Lpc.  The same sequence applied to
++   _GLOBAL_OFFSET_TABLE_ computes the GOT base, which is held in the
++   pseudo PIC register and initialized once per function.
++
++   SYMBOL_LARGE_PIC_GOT
++
++   Generate symbol accesses for preemptible symbols in the large
++   position-independent code model through the GOT, indexed by a full
++   64-bit GOT offset:
++
++   movz tmp, #:gotoff_g3:foo
++   movk tmp, #:gotoff_g2_nc:foo
++   movk tmp, #:gotoff_g1_nc:foo
++   movk tmp, #:gotoff_g0_nc:foo
++   ldr  x0, [gp, tmp]
++
++   The sequences, and the :gotoff_gN: operator spellings, match those
++   used by LLVM for the same code model, so that objects built by either
++   compiler are interchangeable at link time.
+  */
+ enum aarch64_symbol_type
+ {
+@@ -109,6 +146,8 @@ enum aarch64_symbol_type
+   SYMBOL_TLSLE24,
+   SYMBOL_TLSLE32,
+   SYMBOL_TLSLE48,
++  SYMBOL_LARGE_PIC_PREL,
++  SYMBOL_LARGE_PIC_GOT,
+   SYMBOL_FORCE_TO_MEM
+ };
+ 
+@@ -992,6 +1031,7 @@ bool aarch64_is_mov_xn_imm (unsigned HOS
+ bool aarch64_use_return_insn_p (void);
+ bool aarch64_use_simple_return_insn_p (void);
+ const char *aarch64_output_casesi (rtx *);
++const char *aarch64_output_large_pic_prel (rtx *);
+ const char *aarch64_output_load_tp (rtx);
+ const char *aarch64_output_sme_zero_za (rtx);
+ 

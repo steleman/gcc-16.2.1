@@ -1,0 +1,249 @@
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Subject: [PATCH 4/9] aarch64: Add tests for the large PIC code model
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.target/aarch64/large-pic-1.c: New test.
+	* gcc.target/aarch64/large-pic-2.c: New test.
+	* gcc.target/aarch64/large-pic-3.c: New test.
+	* gcc.target/aarch64/large-pic-4.c: New test.
+	* gcc.target/aarch64/large-pic-5.c: New test.
+	* gcc.target/aarch64/large-pic-6.c: New test.
+	* gcc.target/aarch64/large-pic-7.c: New test.
+	* gcc.target/aarch64/large-pic-8.c: New test.
+
+Assisted-by: Claude Code (Opus 5)
+---
+
+diff -Nrup a/gcc/testsuite/gcc.target/aarch64/large-pic-1.c b/gcc/testsuite/gcc.target/aarch64/large-pic-1.c
+--- a/gcc/testsuite/gcc.target/aarch64/large-pic-1.c	1969-12-31 19:00:00.000000000 -0500
++++ b/gcc/testsuite/gcc.target/aarch64/large-pic-1.c	2026-12-25 17:33:52.746292420 -0500
+@@ -0,0 +1,27 @@
++/* Preemptible symbols are loaded from the GOT, indexed by a 64-bit GOT
++   offset, and the GOT base is computed with a 64-bit PC-relative
++   displacement.  */
++/* { dg-do compile } */
++/* { dg-require-effective-target lp64 } */
++/* { dg-require-effective-target fpic } */
++/* { dg-options "-O2 -mcmodel=large -fPIC" } */
++
++extern int ext_var;
++
++int
++f (void)
++{
++  return ext_var;
++}
++
++/* { dg-final { scan-assembler "adr\tx\[0-9\]+, \\.\n" } } */
++/* { dg-final { scan-assembler "movz\tx\[0-9\]+, #:prel_g3:_GLOBAL_OFFSET_TABLE_\\+4\n" } } */
++/* { dg-final { scan-assembler "movk\tx\[0-9\]+, #:prel_g2_nc:_GLOBAL_OFFSET_TABLE_\\+8\n" } } */
++/* { dg-final { scan-assembler "movk\tx\[0-9\]+, #:prel_g1_nc:_GLOBAL_OFFSET_TABLE_\\+12\n" } } */
++/* { dg-final { scan-assembler "movk\tx\[0-9\]+, #:prel_g0_nc:_GLOBAL_OFFSET_TABLE_\\+16\n" } } */
++/* { dg-final { scan-assembler "movz\tx\[0-9\]+, #:gotoff_g3:ext_var\n" } } */
++/* { dg-final { scan-assembler "movk\tx\[0-9\]+, #:gotoff_g2_nc:ext_var\n" } } */
++/* { dg-final { scan-assembler "movk\tx\[0-9\]+, #:gotoff_g1_nc:ext_var\n" } } */
++/* { dg-final { scan-assembler "movk\tx\[0-9\]+, #:gotoff_g0_nc:ext_var\n" } } */
++/* { dg-final { scan-assembler-not "adrp" } } */
++/* { dg-final { scan-assembler-not ":got:" } } */
+diff -Nrup a/gcc/testsuite/gcc.target/aarch64/large-pic-2.c b/gcc/testsuite/gcc.target/aarch64/large-pic-2.c
+--- a/gcc/testsuite/gcc.target/aarch64/large-pic-2.c	1969-12-31 19:00:00.000000000 -0500
++++ b/gcc/testsuite/gcc.target/aarch64/large-pic-2.c	2026-12-25 17:33:52.746425004 -0500
+@@ -0,0 +1,49 @@
++/* Symbols that bind locally, labels and string literals are addressed with
++   a 64-bit PC-relative displacement and do not use the GOT.  */
++/* { dg-do compile } */
++/* { dg-require-effective-target lp64 } */
++/* { dg-require-effective-target fpic } */
++/* { dg-options "-O2 -mcmodel=large -fPIC -fno-section-anchors" } */
++
++static int local_var;
++__attribute__ ((visibility ("hidden"))) int hidden_var[16];
++
++int *
++f1 (void)
++{
++  return &local_var;
++}
++
++int *
++f2 (void)
++{
++  return &hidden_var[5];
++}
++
++const char *
++f3 (void)
++{
++  return "string";
++}
++
++static int
++callee (int x)
++{
++  return x;
++}
++
++int (*
++f4 (void)) (int)
++{
++  return callee;
++}
++
++/* { dg-final { scan-assembler "movz\tx\[0-9\]+, #:prel_g3:local_var\\+4\n" } } */
++/* { dg-final { scan-assembler "movk\tx\[0-9\]+, #:prel_g0_nc:local_var\\+16\n" } } */
++/* { dg-final { scan-assembler "movz\tx\[0-9\]+, #:prel_g3:hidden_var\\+24\n" } } */
++/* { dg-final { scan-assembler "movk\tx\[0-9\]+, #:prel_g0_nc:hidden_var\\+36\n" } } */
++/* { dg-final { scan-assembler "movz\tx\[0-9\]+, #:prel_g3:\\.LC\[0-9\]+\\+4\n" } } */
++/* { dg-final { scan-assembler "movz\tx\[0-9\]+, #:prel_g3:callee\\+4\n" } } */
++/* { dg-final { scan-assembler-not "gotoff" } } */
++/* { dg-final { scan-assembler-not "_GLOBAL_OFFSET_TABLE_" } } */
++/* { dg-final { scan-assembler-not "adrp" } } */
+diff -Nrup a/gcc/testsuite/gcc.target/aarch64/large-pic-3.c b/gcc/testsuite/gcc.target/aarch64/large-pic-3.c
+--- a/gcc/testsuite/gcc.target/aarch64/large-pic-3.c	1969-12-31 19:00:00.000000000 -0500
++++ b/gcc/testsuite/gcc.target/aarch64/large-pic-3.c	2026-12-25 17:33:52.746537740 -0500
+@@ -0,0 +1,19 @@
++/* The GOT base is computed once per function.  */
++/* { dg-do compile } */
++/* { dg-require-effective-target lp64 } */
++/* { dg-require-effective-target fpic } */
++/* { dg-options "-O2 -mcmodel=large -fPIC" } */
++
++extern int a, b, c;
++extern void g (void);
++
++int
++f (void)
++{
++  g ();
++  return a + b + c;
++}
++
++/* { dg-final { scan-assembler-times "#:prel_g3:_GLOBAL_OFFSET_TABLE_\\+4" 1 } } */
++/* { dg-final { scan-assembler-times "#:gotoff_g3:" 3 } } */
++/* { dg-final { scan-assembler "bl\tg\n" } } */
+diff -Nrup a/gcc/testsuite/gcc.target/aarch64/large-pic-4.c b/gcc/testsuite/gcc.target/aarch64/large-pic-4.c
+--- a/gcc/testsuite/gcc.target/aarch64/large-pic-4.c	1969-12-31 19:00:00.000000000 -0500
++++ b/gcc/testsuite/gcc.target/aarch64/large-pic-4.c	2026-12-25 17:33:52.746642806 -0500
+@@ -0,0 +1,23 @@
++/* Initial-exec TLS uses the MOVZ/MOVK GOTTPREL relocations indexing the GOT
++   base; local-exec is unchanged.  */
++/* { dg-do compile } */
++/* { dg-require-effective-target lp64 } */
++/* { dg-require-effective-target fpic } */
++/* { dg-require-effective-target tls_native } */
++/* { dg-options "-O2 -mcmodel=large -fPIC" } */
++
++extern __thread int ie_var __attribute__ ((tls_model ("initial-exec")));
++__thread int le_var __attribute__ ((tls_model ("local-exec"))) = 1;
++
++int
++f (void)
++{
++  return ie_var + le_var;
++}
++
++/* { dg-final { scan-assembler "movz\tx\[0-9\]+, #:gottprel_g1:ie_var\n" } } */
++/* { dg-final { scan-assembler "movk\tx\[0-9\]+, #:gottprel_g0_nc:ie_var\n" } } */
++/* { dg-final { scan-assembler "#:prel_g3:_GLOBAL_OFFSET_TABLE_\\+4" } } */
++/* { dg-final { scan-assembler ":tprel_(hi12|g2):le_var" } } */
++/* { dg-final { scan-assembler-not ":gottprel:" } } */
++/* { dg-final { scan-assembler-not "adrp" } } */
+diff -Nrup a/gcc/testsuite/gcc.target/aarch64/large-pic-5.c b/gcc/testsuite/gcc.target/aarch64/large-pic-5.c
+--- a/gcc/testsuite/gcc.target/aarch64/large-pic-5.c	1969-12-31 19:00:00.000000000 -0500
++++ b/gcc/testsuite/gcc.target/aarch64/large-pic-5.c	2026-12-25 17:33:52.746739277 -0500
+@@ -0,0 +1,15 @@
++/* General-dynamic TLS has no large-model access sequence.  */
++/* { dg-do compile } */
++/* { dg-require-effective-target lp64 } */
++/* { dg-require-effective-target fpic } */
++/* { dg-require-effective-target tls_native } */
++/* { dg-options "-O2 -mcmodel=large -fPIC" } */
++
++extern __thread int gd_var; /* { dg-message "sorry, unimplemented: general-dynamic and local-dynamic TLS models are not supported" } */
++/* { dg-message "use '-ftls-model=initial-exec'" "" { target *-*-* } .-1 } */
++
++int
++f (void)
++{
++  return gd_var;
++}
+diff -Nrup a/gcc/testsuite/gcc.target/aarch64/large-pic-6.c b/gcc/testsuite/gcc.target/aarch64/large-pic-6.c
+--- a/gcc/testsuite/gcc.target/aarch64/large-pic-6.c	1969-12-31 19:00:00.000000000 -0500
++++ b/gcc/testsuite/gcc.target/aarch64/large-pic-6.c	2026-12-25 17:33:52.746847762 -0500
+@@ -0,0 +1,27 @@
++/* Same as large-pic-1.c and large-pic-2.c, without optimization.  */
++/* { dg-do compile } */
++/* { dg-require-effective-target lp64 } */
++/* { dg-require-effective-target fpic } */
++/* { dg-options "-O0 -mcmodel=large -fPIC -fno-section-anchors" } */
++
++extern int ext_var;
++static int local_var;
++
++int
++f (int i)
++{
++  static void *labels[] = { 0 };
++  void *tbl[] = { &&l0, &&l1 };
++  labels[0] = tbl[i];
++  goto *tbl[i];
++ l0:
++  return ext_var;
++ l1:
++  return local_var;
++}
++
++/* { dg-final { scan-assembler "#:prel_g3:_GLOBAL_OFFSET_TABLE_\\+4" } } */
++/* { dg-final { scan-assembler "#:gotoff_g3:ext_var" } } */
++/* { dg-final { scan-assembler "#:prel_g3:local_var\\+4" } } */
++/* { dg-final { scan-assembler "#:prel_g3:\\.L\[0-9\]+\\+4" } } */
++/* { dg-final { scan-assembler-not "adrp" } } */
+diff -Nrup a/gcc/testsuite/gcc.target/aarch64/large-pic-7.c b/gcc/testsuite/gcc.target/aarch64/large-pic-7.c
+--- a/gcc/testsuite/gcc.target/aarch64/large-pic-7.c	1969-12-31 19:00:00.000000000 -0500
++++ b/gcc/testsuite/gcc.target/aarch64/large-pic-7.c	2026-12-25 17:33:52.746942395 -0500
+@@ -0,0 +1,8 @@
++/* { dg-do preprocess } */
++/* { dg-require-effective-target lp64 } */
++/* { dg-require-effective-target fpic } */
++/* { dg-options "-mcmodel=large -fPIC" } */
++
++#ifndef __AARCH64_CMODEL_LARGE__
++#error __AARCH64_CMODEL_LARGE__ not defined
++#endif
+diff -Nrup a/gcc/testsuite/gcc.target/aarch64/large-pic-8.c b/gcc/testsuite/gcc.target/aarch64/large-pic-8.c
+--- a/gcc/testsuite/gcc.target/aarch64/large-pic-8.c	1969-12-31 19:00:00.000000000 -0500
++++ b/gcc/testsuite/gcc.target/aarch64/large-pic-8.c	2026-12-25 17:33:52.747051117 -0500
+@@ -0,0 +1,32 @@
++/* Jump tables are addressed PC-relatively and switch dispatch is
++   unchanged.  */
++/* { dg-do compile } */
++/* { dg-require-effective-target lp64 } */
++/* { dg-require-effective-target fpic } */
++/* { dg-options "-O2 -mcmodel=large -fPIC -fno-section-anchors" } */
++
++extern void g0 (void), g1 (void), g2 (void), g3 (void), g4 (void), g5 (void);
++extern void g6 (void), g7 (void), g8 (void), g9 (void), g10 (void);
++
++void
++f (int i)
++{
++  switch (i)
++    {
++    case 0: g0 (); break;
++    case 1: g1 (); break;
++    case 2: g2 (); break;
++    case 3: g3 (); break;
++    case 4: g4 (); break;
++    case 5: g5 (); break;
++    case 6: g6 (); break;
++    case 7: g7 (); break;
++    case 8: g8 (); break;
++    case 9: g9 (); break;
++    case 10: g10 (); break;
++    }
++}
++
++/* { dg-final { scan-assembler "#:prel_g3:\\.L\[0-9\]+\\+4" } } */
++/* { dg-final { scan-assembler-not "_GLOBAL_OFFSET_TABLE_" } } */
++/* { dg-final { scan-assembler-not "adrp" } } */
