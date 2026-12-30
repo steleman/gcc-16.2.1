@@ -246,16 +246,29 @@ vect_get_smallest_scalar_type (stmt_vec_info stmt_info, tree scalar_type)
    tested at run-time.  Return TRUE if DDR was successfully inserted.
    Return false if versioning is not supported.  */
 
+/* The most run-time tests for overlap that a loop may be given:
+   -fruntime-overlap-check= if it was used, and otherwise the parameter
+   vect-max-version-for-alias-checks.  */
+
+static unsigned
+vect_max_alias_checks (void)
+{
+  if (flag_runtime_overlap_check >= 0)
+    return flag_runtime_overlap_check;
+  return param_vect_max_version_for_alias_checks;
+}
+
 static opt_result
 vect_mark_for_runtime_alias_test (ddr_p ddr, loop_vec_info loop_vinfo)
 {
   class loop *loop = LOOP_VINFO_LOOP (loop_vinfo);
 
-  if ((unsigned) param_vect_max_version_for_alias_checks == 0)
+  if (vect_max_alias_checks () == 0)
     return opt_result::failure_at (vect_location,
 				   "will not create alias checks, as"
+				   " -fruntime-overlap-check= or"
 				   " --param vect-max-version-for-alias-checks"
-				   " == 0\n");
+				   " is 0\n");
 
   opt_result res
     = runtime_alias_check_p (ddr, loop,
@@ -4453,14 +4466,18 @@ vect_prune_runtime_alias_test_list (loop_vec_info loop_vinfo)
     dump_printf_loc (MSG_NOTE, vect_location,
 		     "improved number of alias checks from %d to %d\n",
 		     may_alias_ddrs.length (), count);
-  unsigned limit = param_vect_max_version_for_alias_checks;
-  if (loop_cost_model (LOOP_VINFO_LOOP (loop_vinfo)) == VECT_COST_MODEL_CHEAP)
-    limit = param_vect_max_version_for_alias_checks * 6 / 10;
+  /* A number that was asked for with -fruntime-overlap-check= is taken as
+     it is; the default is lower with the cheap cost model.  */
+  unsigned limit = vect_max_alias_checks ();
+  if (flag_runtime_overlap_check < 0
+      && loop_cost_model (LOOP_VINFO_LOOP (loop_vinfo)) == VECT_COST_MODEL_CHEAP)
+    limit = limit * 6 / 10;
   if (count > limit)
     return opt_result::failure_at
       (vect_location,
-       "number of versioning for alias run-time tests exceeds %d "
-       "(--param vect-max-version-for-alias-checks)\n", limit);
+       "number of versioning for alias run-time tests, %d, exceeds %d "
+       "(-fruntime-overlap-check=, or "
+       "--param vect-max-version-for-alias-checks)\n", count, limit);
 
   return opt_result::success ();
 }

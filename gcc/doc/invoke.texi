@@ -624,7 +624,8 @@ Objective-C and Objective-C++ Dialects}.
 -finline-stringops@r{[}=@var{fn}@r{]}
 -fipa-modref  -fipa-cp  -fipa-cp-clone
 -fipa-bit-cp  -fipa-vrp  -fipa-pta  -fipa-profile  -fipa-pure-const
--flto-loop-fusion  -fremap-arrays  -fstore-loaded-memory
+-flto-loop-fusion  -fremap-arrays  -fruntime-overlap-check=@var{n}
+-fstore-loaded-memory
 -fipa-reference  -fipa-reference-addressable  -fipa-reorder-for-locality
 -fipa-sra  -fipa-stack-alignment
 -fipa-icf  -fipa-icf-functions  -fipa-icf-variables
@@ -14675,6 +14676,24 @@ option is not enabled by default otherwise.
 @item -fipa-stack-alignment
 Reduce stack alignment on call sites if possible.
 Enabled by default.
+
+@opindex fruntime-overlap-check
+@item -fruntime-overlap-check=@var{n}
+Let the vectorizer make up to @var{n} tests at run time to see that the
+pieces of memory that a loop reads and writes do not overlap.  A loop that
+works through pointers can be vectorized only if they do not; where the
+compiler cannot prove it, it makes two versions of the loop and tests the
+addresses when the loop is entered.  A loop that would need more tests
+than the limit is not vectorized, and
+@option{-fopt-info-vec-missed} says how many it would need.
+
+Without this option the limit is that of
+@option{--param vect-max-version-for-alias-checks}, 15 by default, and
+six tenths of it with @option{-fvect-cost-model=cheap}.  With it, the
+limit is @var{n} for every cost model, and the parameter is not looked
+at.  @option{-fruntime-overlap-check=0} turns the tests off.  Each test is
+a few instructions executed once when the loop is entered; a higher limit
+costs code size and nothing else.
 
 @opindex fstore-loaded-memory
 @opindex fno-store-loaded-memory

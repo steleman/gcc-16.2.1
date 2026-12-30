@@ -2227,6 +2227,10 @@ fipa-struct-reorg
 Common Ignore
 Does nothing. Preserved for backward compatibility.
 
+fruntime-overlap-check=
+Common Joined RejectNegative UInteger Var(flag_runtime_overlap_check) Init(-1) Optimization
+-fruntime-overlap-check=<number>	The most tests at run time that the vectorizer makes to see that the memory accessed by a loop does not overlap.
+
 fstore-loaded-memory
 Common Var(flag_store_loaded_memory) Init(0) Optimization
 Allow a loop to store back what it loaded where the program stored only under a condition.
