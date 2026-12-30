@@ -127,6 +127,18 @@
    movk tmp, #:gotoff_g0_nc:foo
    ldr  x0, [gp, tmp]
 
+   SYMBOL_LARGE_PIC_TLSIE
+
+   Initial-exec TLS in the large position-independent code model.  The
+   offset of the symbol's GOT entry from the GOT base is built with
+   R_AARCH64_TLSIE_MOVW_GOTTPREL_G1 and _G0_NC:
+
+   movz tmp, #:gottprel_g1:foo
+   movk tmp, #:gottprel_g0_nc:foo
+   ldr  tmp, [gp, tmp]
+   mrs  tp, tpidr_el0
+   add  x0, tp, tmp
+
    The sequences, and the :gotoff_gN: operator spellings, match those
    used by LLVM for the same code model, so that objects built by either
    compiler are interchangeable at link time.
@@ -148,6 +160,7 @@ enum aarch64_symbol_type
   SYMBOL_TLSLE48,
   SYMBOL_LARGE_PIC_PREL,
   SYMBOL_LARGE_PIC_GOT,
+  SYMBOL_LARGE_PIC_TLSIE,
   SYMBOL_FORCE_TO_MEM
 };
 

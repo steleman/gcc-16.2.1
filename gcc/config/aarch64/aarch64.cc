@@ -3444,6 +3444,31 @@ aarch64_large_pic_got_base (void)
   return pic_offset_table_rtx;
 }
 
+/* Diagnose a general-dynamic or local-dynamic TLS access to IMM in the
+   large position-independent code model.  Both need TLS descriptors or
+   __tls_get_addr, whose only defined access sequences are ADRP-based and
+   so limited to +/-4GB.  Emitting them would silently reintroduce the
+   limit the code model exists to remove.  */
+
+static void
+aarch64_check_large_pic_tls (rtx imm)
+{
+  static bool diagnosed = false;
+
+  if (aarch64_cmodel != AARCH64_CMODEL_LARGE_PIC || diagnosed)
+    return;
+
+  diagnosed = true;
+  poly_int64 offset;
+  rtx sym = strip_offset_and_salt (imm, &offset);
+  tree decl = SYMBOL_REF_P (sym) ? SYMBOL_REF_DECL (sym) : NULL_TREE;
+  location_t loc = decl ? DECL_SOURCE_LOCATION (decl) : input_location;
+  sorry_at (loc, "general-dynamic and local-dynamic TLS models are not "
+	    "supported with %<-mcmodel=large%> and %<-f%s%>",
+	    flag_pic > 1 ? "PIC" : "pic");
+  inform (loc, "use %<-ftls-model=initial-exec%> or %<-ftls-model=local-exec%>");
+}
+
 /* Output the instruction sequence for the aarch64_load_large_pic_prel
    pattern: OPERANDS[0] is the destination, OPERANDS[1] the symbolic
    expression and OPERANDS[2] the scratch register.  */
@@ -3621,7 +3646,25 @@ aarch64_load_symref_appropriately (rtx dest, rtx imm,
 	return;
       }
 
+    case SYMBOL_LARGE_PIC_TLSIE:
+      {
+	gcc_assert (GET_MODE (dest) == DImode && can_create_pseudo_p ());
+	rtx gp = aarch64_large_pic_got_base ();
+	rtx off = gen_reg_rtx (DImode);
+	emit_insn (gen_aarch64_large_pic_movw_gottprel (off, imm));
+	rtx mem = gen_const_mem (DImode, gen_rtx_PLUS (DImode, gp, off));
+	MEM_NOTRAP_P (mem) = 1;
+	rtx tprel = gen_reg_rtx (DImode);
+	emit_insn (gen_rtx_SET (tprel, mem));
+	rtx tp = aarch64_load_tp (NULL);
+	emit_insn (gen_rtx_SET (dest, gen_rtx_PLUS (DImode, tp, tprel)));
+	if (REG_P (dest))
+	  set_unique_reg_note (get_last_insn (), REG_EQUIV, imm);
+	return;
+      }
+
     case SYMBOL_SMALL_TLSGD:
+      aarch64_check_large_pic_tls (imm);
       {
 	rtx_insn *insns;
 	/* The return type of __tls_get_addr is the C pointer type
@@ -3649,6 +3692,7 @@ aarch64_load_symref_appropriately (rtx dest, rtx imm,
       }
 
     case SYMBOL_SMALL_TLSDESC:
+      aarch64_check_large_pic_tls (imm);
       {
 	machine_mode mode = GET_MODE (dest);
 	rtx x0 = gen_rtx_REG (mode, R0_REGNUM);
@@ -6853,6 +6897,7 @@ aarch64_expand_mov_immediate (rtx dest, rtx imm)
 	case SYMBOL_TINY_GOT:
 	case SYMBOL_TINY_TLSIE:
 	case SYMBOL_LARGE_PIC_GOT:
+	case SYMBOL_LARGE_PIC_TLSIE:
 	  if (const_offset != 0)
 	    {
 	      gcc_assert(can_create_pseudo_p ());
@@ -22213,6 +22258,8 @@ aarch64_classify_tls_symbol (rtx x)
 	case AARCH64_CMODEL_TINY:
 	case AARCH64_CMODEL_TINY_PIC:
 	  return SYMBOL_TINY_TLSIE;
+	case AARCH64_CMODEL_LARGE_PIC:
+	  return SYMBOL_LARGE_PIC_TLSIE;
 	default:
 	  return SYMBOL_SMALL_TLSIE;
 	}

@@ -268,6 +268,7 @@
     UNSPEC_GOTTINYTLS
     UNSPEC_LARGE_PIC_PREL
     UNSPEC_LARGE_PIC_GOTOFF
+    UNSPEC_LARGE_PIC_GOTTPREL
     UNSPEC_STP
     UNSPEC_LDP_FST
     UNSPEC_LDP_SND
@@ -8133,6 +8134,18 @@
   "movz\\t%0, #:gotoff_g3:%1\;movk\\t%0, #:gotoff_g2_nc:%1\;movk\\t%0, #:gotoff_g1_nc:%1\;movk\\t%0, #:gotoff_g0_nc:%1"
   [(set_attr "type" "multiple")
    (set_attr "length" "16")]
+)
+
+;; The offset of a TLS symbol's initial-exec GOT entry from the GOT base,
+;; using R_AARCH64_TLSIE_MOVW_GOTTPREL_G1 and _G0_NC.
+(define_insn "aarch64_large_pic_movw_gottprel"
+  [(set (match_operand:DI 0 "register_operand" "=r")
+	(unspec:DI [(match_operand 1 "aarch64_tls_ie_symref" "S")]
+		   UNSPEC_LARGE_PIC_GOTTPREL))]
+  "aarch64_cmodel == AARCH64_CMODEL_LARGE_PIC"
+  "movz\\t%0, #:gottprel_g1:%1\;movk\\t%0, #:gottprel_g0_nc:%1"
+  [(set_attr "type" "multiple")
+   (set_attr "length" "8")]
 )
 
 (define_insn "tlsie_tiny_<mode>"
