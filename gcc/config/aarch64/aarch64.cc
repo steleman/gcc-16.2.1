@@ -20349,11 +20349,16 @@ initialize_aarch64_code_model (struct gcc_options *opts)
 	}
       break;
     case AARCH64_CMODEL_LARGE:
-      if (opts->x_flag_pic)
-	sorry ("code model %qs with %<-f%s%>", "large",
-	       opts->x_flag_pic > 1 ? "PIC" : "pic");
       if (opts->x_aarch64_abi == AARCH64_ABI_ILP32)
 	sorry ("code model %qs not supported in ilp32 mode", "large");
+      else if (opts->x_flag_pic)
+	{
+	  if (TARGET_PECOFF)
+	    sorry ("code model %qs with %<-f%s%>", "large",
+		   opts->x_flag_pic > 1 ? "PIC" : "pic");
+	  else
+	    aarch64_cmodel = AARCH64_CMODEL_LARGE_PIC;
+	}
       break;
     case AARCH64_CMODEL_TINY_PIC:
     case AARCH64_CMODEL_SMALL_PIC:
