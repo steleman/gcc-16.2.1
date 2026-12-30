@@ -945,6 +945,12 @@ ifcvt_memrefs_wont_trap (gimple *stmt, vec<data_reference_p> drs)
 	  /* or the base is known to be not readonly.  */
 	  || base_object_writable (DR_REF (a)))
 	return !ref_can_have_store_data_races (base);
+
+      /* With -fstore-loaded-memory the user has said that memory which an
+	 iteration loads may be stored to: it can be written, and no other
+	 thread writes it meanwhile.  */
+      if (flag_store_loaded_memory && DR_RW_UNCONDITIONALLY (*master_dr))
+	return true;
     }
 
   return false;

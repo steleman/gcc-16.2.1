@@ -2227,6 +2227,10 @@ fipa-struct-reorg
 Common Ignore
 Does nothing. Preserved for backward compatibility.
 
+fstore-loaded-memory
+Common Var(flag_store_loaded_memory) Init(0) Optimization
+Allow a loop to store back what it loaded where the program stored only under a condition.
+
 flto-loop-fusion
 Common Var(flag_lto_loop_fusion) Init(0)
 With -flto, fuse the loops of routines that are called one after another.

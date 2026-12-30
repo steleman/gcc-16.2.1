@@ -624,7 +624,7 @@ Objective-C and Objective-C++ Dialects}.
 -finline-stringops@r{[}=@var{fn}@r{]}
 -fipa-modref  -fipa-cp  -fipa-cp-clone
 -fipa-bit-cp  -fipa-vrp  -fipa-pta  -fipa-profile  -fipa-pure-const
--flto-loop-fusion  -fremap-arrays
+-flto-loop-fusion  -fremap-arrays  -fstore-loaded-memory
 -fipa-reference  -fipa-reference-addressable  -fipa-reorder-for-locality
 -fipa-sra  -fipa-stack-alignment
 -fipa-icf  -fipa-icf-functions  -fipa-icf-variables
@@ -14675,6 +14675,23 @@ option is not enabled by default otherwise.
 @item -fipa-stack-alignment
 Reduce stack alignment on call sites if possible.
 Enabled by default.
+
+@opindex fstore-loaded-memory
+@opindex fno-store-loaded-memory
+@item -fstore-loaded-memory
+Allow the compiler to make a store that a loop does under a condition
+unconditional when every iteration loads the same memory: where the
+condition is false, the value that was loaded is stored back.  The body
+of the loop is then free of branches and can be vectorized also where a
+masked store cannot be used, as for data that is not contiguous.
+
+This writes memory that the program as written did not write.  The result
+is wrong if another thread writes that memory at the same time, and the
+program faults if the memory can be read but not written.  Use it only
+for programs for which neither can happen.  @option{-fallow-store-data-races}
+gives the first permission only, and only for memory that the compiler
+knows to be writable.  This option is not enabled at any optimization
+level.
 
 @opindex flto-loop-fusion
 @opindex fno-lto-loop-fusion
