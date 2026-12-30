@@ -12594,6 +12594,14 @@ riscv_option_override (void)
   if (flag_pic && riscv_cmodel != CM_LARGE)
     riscv_cmodel = CM_PIC;
 
+  /* The large code model uses 8-byte PC-relative pointers in exception
+     handling data (see ASM_PREFERRED_EH_DATA_FORMAT).  The assembler
+     always encodes an FDE's initial location with 4 bytes when it builds
+     .eh_frame from .cfi_* directives, so emit .eh_frame directly unless
+     the user asked for the directives.  */
+  if (riscv_cmodel == CM_LARGE && !OPTION_SET_P (flag_dwarf2_cfi_asm))
+    flag_dwarf2_cfi_asm = 0;
+
   /* We need to save the fp with ra for non-leaf functions with no fp and ra
      for leaf functions while no-omit-frame-pointer with
      omit-leaf-frame-pointer.  The x_flag_omit_frame_pointer has the first
