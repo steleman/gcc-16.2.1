@@ -1,9 +1,10 @@
 # Research documents
 
 This branch holds the documents of the loop optimization work, as LaTeX
-source and as PDF. It has no compiler source: the GCC 16.2.1 source with
-the changes that the documents describe will be published in this
-repository on a branch of its own.
+source and as PDF. It has no compiler source. The GCC 16.2.1 source with
+the changes that the documents describe is on the branch `loop-work` of
+this repository; `main` has GCC 16.2.1 with the large code model series
+only, which is what the Fedora 44 packages are built from.
 
 | Document | What it covers |
 |---|---|
