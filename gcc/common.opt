@@ -2227,6 +2227,10 @@ fipa-struct-reorg
 Common Ignore
 Does nothing. Preserved for backward compatibility.
 
+fremap-arrays
+Common Var(flag_remap_arrays) Init(0)
+Lay out heap arrays that are used as arrays of records as records of arrays.
+
 fipa-vrp
 Common Var(flag_ipa_vrp) Optimization
 Perform IPA Value Range Propagation.

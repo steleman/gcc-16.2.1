@@ -624,6 +624,7 @@ Objective-C and Objective-C++ Dialects}.
 -finline-stringops@r{[}=@var{fn}@r{]}
 -fipa-modref  -fipa-cp  -fipa-cp-clone
 -fipa-bit-cp  -fipa-vrp  -fipa-pta  -fipa-profile  -fipa-pure-const
+-fremap-arrays
 -fipa-reference  -fipa-reference-addressable  -fipa-reorder-for-locality
 -fipa-sra  -fipa-stack-alignment
 -fipa-icf  -fipa-icf-functions  -fipa-icf-variables
@@ -14674,6 +14675,33 @@ option is not enabled by default otherwise.
 @item -fipa-stack-alignment
 Reduce stack alignment on call sites if possible.
 Enabled by default.
+
+@opindex fremap-arrays
+@opindex fno-remap-arrays
+@item -fremap-arrays
+Lay out a heap array that the program uses as an array of records, with
+element @var{e} of record @var{c} at index @var{k} * @var{c} + @var{e},
+with the elements @var{e} of all the records next to one another.  A loop
+over the records that reads and writes the same elements of each then
+walks a few arrays one element at a time and can be vectorized with
+plain loads and stores.
+
+Every use of the array has to be found for this, so the option is meant
+to be used with @option{-flto} and has to be given when linking.  An
+array is laid out again only if every use of it is understood: it is
+allocated with @code{malloc} with a size that is a constant, its address
+is kept in registers or in static variables that hold nothing else and
+are not visible to other partitions of the program, it is passed only to
+functions that nothing outside can call, and it is read and written an
+element at a time at addresses that step by whole records.  Otherwise
+the program is left as it is.  The record and the element are inferred
+from the addresses.  @option{-fdump-ipa-remap-arrays} says what was done
+or why nothing was.
+
+The loop that results often needs more run-time checks for overlap than
+the vectorizer allows by default; see
+@option{--param vect-max-version-for-alias-checks}.  This option is not
+enabled at any optimization level.
 
 @opindex fipa-pta
 @opindex fno-ipa-pta

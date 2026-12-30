@@ -1598,6 +1598,7 @@ OBJS = \
 	ipa-reference.o \
 	ipa-ref.o \
 	ipa-utils.o \
+	ipa-remap-arrays.o \
 	ipa-strub.o \
 	ipa.o \
 	ira.o \
