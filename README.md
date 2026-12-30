@@ -45,6 +45,29 @@ linker that implement the same sequences:
 - Binutils: https://github.com/steleman/binutils-2.46.1
 - LLVM, Clang and lld: https://github.com/steleman/llvm-23.1.8
 
+## The loop work on this branch
+
+This branch, `loop-work`, is `main` plus seven commits. They are not in the
+RPMs.
+
+| Option | What it does |
+|---|---|
+| `-fremap-arrays` | At link time, lays a heap array of records out as a record of arrays, without a change to the source. |
+| `-flto-loop-fusion` | At link time, runs the loops of routines that are called in a row as one loop. Three commits: inlining, flag versioning, and a loop fusion pass, which GCC did not have. |
+| `-fstore-loaded-memory` | Lets if-conversion store back what was loaded, so that the fused loops can be vectorized. Not safe in general. |
+| `-fruntime-overlap-check=`*n* | The number of run-time overlap tests the vectorizer may make for a loop. |
+| `-floop-unfolding` | Peels the first iterations of a loop whose variables are irregular only at the start. |
+
+The options are off by default. They are described, with measurements and
+with the cases in which they must not be used, in the documents on the
+branch `research-docs` (`flags_and_knobs.pdf` first).
+
+**These are prototypes and have had far less testing than the code model
+series.** Array remapping and loop fusion were each developed on one
+program (519.lbm_r and libquantum 0.2.4) and have a few tests of their
+own. GCC's execution tests were run with `-floop-unfolding` only. The full
+GCC test suite was not run with any of them.
+
 ## Packages
 
 `rpm/` holds the Fedora 44 spec file with the series added and the files
