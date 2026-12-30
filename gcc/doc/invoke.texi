@@ -31347,7 +31347,18 @@ executables or libraries.
 @opindex mcmodel=large
 @item -mcmodel=large
 Generate code for a large code model, which has no restrictions on size or
-placement of symbols.
+placement of symbols.  This code model is only available for RV64 and is
+incompatible with @option{-mexplicit-relocs}.
+
+Combined with @option{-fpic}, @option{-fPIC}, @option{-fpie} or
+@option{-fPIE}, symbol addresses are not placed in the per-function literal
+pool directly.  Instead the pool holds the link-time constant displacement
+from each entry to either a symbol that binds locally or a slot in
+@code{.data.rel.ro} holding the address of any other symbol, so the code
+needs no dynamic relocations.  Thread-local storage is accessed with the
+usual PC-relative sequences, which limit the distance between the code and
+the global offset table to 2 GiB.  This form of the large code model is not
+part of the RISC-V ELF psABI.
 
 @opindex mexplicit-relocs
 @opindex mno-explicit-relocs

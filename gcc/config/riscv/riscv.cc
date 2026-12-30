@@ -12591,11 +12591,7 @@ riscv_option_override (void)
   if (riscv_cmodel == CM_LARGE && TARGET_EXPLICIT_RELOCS)
     sorry ("code model %qs with %qs", "large", "-mexplicit-relocs");
 
-  if (riscv_cmodel == CM_LARGE && flag_pic)
-    sorry ("code model %qs with %qs", "large",
-	   global_options.x_flag_pic > 1 ? "-fPIC" : "-fpic");
-
-  if (flag_pic)
+  if (flag_pic && riscv_cmodel != CM_LARGE)
     riscv_cmodel = CM_PIC;
 
   /* We need to save the fp with ra for non-leaf functions with no fp and ra
