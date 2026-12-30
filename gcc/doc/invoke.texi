@@ -624,7 +624,8 @@ Objective-C and Objective-C++ Dialects}.
 -finline-stringops@r{[}=@var{fn}@r{]}
 -fipa-modref  -fipa-cp  -fipa-cp-clone
 -fipa-bit-cp  -fipa-vrp  -fipa-pta  -fipa-profile  -fipa-pure-const
--flto-loop-fusion  -fremap-arrays  -fruntime-overlap-check=@var{n}
+-floop-unfolding  -flto-loop-fusion  -fremap-arrays
+-fruntime-overlap-check=@var{n}
 -fstore-loaded-memory
 -fipa-reference  -fipa-reference-addressable  -fipa-reorder-for-locality
 -fipa-sra  -fipa-stack-alignment
@@ -14676,6 +14677,43 @@ option is not enabled by default otherwise.
 @item -fipa-stack-alignment
 Reduce stack alignment on call sites if possible.
 Enabled by default.
+
+@opindex floop-unfolding
+@opindex fno-loop-unfolding
+@item -floop-unfolding
+Do the first iterations of a loop ahead of it, when the variables that the
+loop carries from one iteration to the next are irregular only at the
+start.  In
+
+@smallexample
+for (i = 2; i < n; i++)
+  @{
+    a[i] = b[i] + b[j];
+    j = i - wrap;
+    wrap = 1;
+  @}
+@end smallexample
+
+@noindent
+@code{wrap} is 1 from the second iteration on and @code{j} is
+@code{i - 2} from the third.  With two iterations peeled, the loop that
+remains has only its counter and can be vectorized.
+
+For every variable that goes around the loop the compiler computes after
+how many iterations it is determined, that is, invariant or a linear
+function of the counter, and peels the largest such number of iterations.
+A variable that is assigned on one side of a test is determined one
+iteration after the test is.  Sums and other values that keep changing are
+never determined and are not peeled for.
+
+The loop is not changed if more than
+@option{--param loop-unfold-max-iterations} iterations (7 by default) would
+have to be peeled, or if they would put more than
+@option{--param loop-unfold-max-insns} instructions (400 by default) in
+front of the loop.  The option makes code larger by the peeled iterations.
+@option{-fdump-tree-unfold-details} lists the variables of each loop and
+the numbers found, and @option{-fopt-info-loop} says which loops were
+unfolded.  This option is not enabled at any optimization level.
 
 @opindex fruntime-overlap-check
 @item -fruntime-overlap-check=@var{n}

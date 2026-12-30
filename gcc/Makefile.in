@@ -1808,6 +1808,7 @@ OBJS = \
 	tree-ssa-phiopt.o \
 	tree-ssa-phiprop.o \
 	tree-loop-fuse.o \
+	tree-ssa-loop-unfold.o \
 	tree-ssa-pre.o \
 	tree-ssa-propagate.o \
 	tree-ssa-reassoc.o \

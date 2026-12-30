@@ -706,6 +706,14 @@ Maximum length of partial antic set when performing tree pre optimization.
 Common Joined UInteger Var(param_max_peel_branches) Init(32) Param Optimization
 The maximum number of branches on the path through the peeled sequence.
 
+-param=loop-unfold-max-iterations=
+Common Joined UInteger Var(param_loop_unfold_max_iterations) Init(7) IntegerRange(0, 64) Param Optimization
+The most iterations that -floop-unfolding peels from a loop.
+
+-param=loop-unfold-max-insns=
+Common Joined UInteger Var(param_loop_unfold_max_insns) Init(400) Param Optimization
+The most instructions that -floop-unfolding puts in front of a loop.
+
 -param=max-peel-times=
 Common Joined UInteger Var(param_max_peel_times) Init(16) Param Optimization
 The maximum number of peelings of a single loop.

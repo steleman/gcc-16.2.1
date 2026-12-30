@@ -2227,6 +2227,10 @@ fipa-struct-reorg
 Common Ignore
 Does nothing. Preserved for backward compatibility.
 
+floop-unfolding
+Common Var(flag_loop_unfolding) Init(0) Optimization
+Peel the first iterations of a loop after which the variables it carries are invariant or linear in its counter.
+
 fruntime-overlap-check=
 Common Joined RejectNegative UInteger Var(flag_runtime_overlap_check) Init(-1) Optimization
 -fruntime-overlap-check=<number>	The most tests at run time that the vectorizer makes to see that the memory accessed by a loop does not overlap.
