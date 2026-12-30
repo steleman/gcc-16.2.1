@@ -624,7 +624,7 @@ Objective-C and Objective-C++ Dialects}.
 -finline-stringops@r{[}=@var{fn}@r{]}
 -fipa-modref  -fipa-cp  -fipa-cp-clone
 -fipa-bit-cp  -fipa-vrp  -fipa-pta  -fipa-profile  -fipa-pure-const
--fremap-arrays
+-flto-loop-fusion  -fremap-arrays
 -fipa-reference  -fipa-reference-addressable  -fipa-reorder-for-locality
 -fipa-sra  -fipa-stack-alignment
 -fipa-icf  -fipa-icf-functions  -fipa-icf-variables
@@ -14675,6 +14675,32 @@ option is not enabled by default otherwise.
 @item -fipa-stack-alignment
 Reduce stack alignment on call sites if possible.
 Enabled by default.
+
+@opindex flto-loop-fusion
+@opindex fno-lto-loop-fusion
+@item -flto-loop-fusion
+When a function calls several routines in a row and each of them is a loop
+over the same data, run the loops as one: the data is walked once where it
+was walked once for each routine.  The option is meant to be used with
+@option{-flto} and has to be given both when compiling and when linking;
+the loops are fused only within one partition of the program, so a program
+of some size also needs @option{-flto-partition=one}.
+
+With the option, a routine that has a loop of its own and is within
+@option{--param max-inline-insns-auto}, which defaults to 60 with it, is
+inlined wherever it is called, and a function of that size that is called
+from several places is not made larger by inlining into it.  A function
+that tests global flags (static variables of an integer type that are only
+loaded and stored whole) gets a second version for the case in which the
+flags have the values they were initialized with, entered when they do, in
+which the tests and what they guard are gone; the version is made only if
+nothing left in it can change a flag.  Loops that then follow one another,
+run the same number of times and do not depend on one another across
+iterations are fused.
+
+The generated code is larger.  @option{-fdump-ipa-flag-versioning} and
+@option{-fdump-tree-lfuse-details} say what was done and why not.  This
+option is not enabled at any optimization level.
 
 @opindex fremap-arrays
 @opindex fno-remap-arrays
