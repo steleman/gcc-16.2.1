@@ -51,7 +51,11 @@ linker that implement the same sequences:
 used to build the packages natively under emulation in a container; see
 `rpm/README.md`.
 
-- aarch64: built, release `16.2.1-3.fc44.lpic1`.
-- riscv64: the build is running at the time of writing (30 December 2026),
-  release `16.2.1-3.fc44.lpic1.nolto`. This file will be updated when it is
-  done.
+Both are built (31 December 2026):
+
+- aarch64: release `16.2.1-3.fc44.lpic1`, 95 packages.
+- riscv64: release `16.2.1-3.fc44.lpic1.nolto`, 83 packages. The compiler
+  was built with a plain bootstrap, without the profile-guided round and
+  without link-time optimization of the compiler itself. There are no
+  COBOL, offloading or hardware-assisted address sanitizer packages for
+  it.
