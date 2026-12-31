@@ -347,6 +347,11 @@ unfold_loops (function *fun)
   bool changed = false;
   for (auto loop : loops_list (fun, LI_ONLY_INNERMOST))
     {
+      /* "#pragma loopopt unfold" and "nounfold" come before the option.  */
+      if ((loop->loopopt & LOOPOPT_NOUNFOLD)
+	  || !(flag_loop_unfolding || (loop->loopopt & LOOPOPT_UNFOLD)))
+	continue;
+
       if (loop->unroll
 	  || !optimize_loop_for_speed_p (loop)
 	  || !single_exit (loop)
@@ -425,9 +430,17 @@ public:
     : gimple_opt_pass (pass_data_loop_unfold, ctxt)
   {}
 
-  bool gate (function *) final override
+  bool gate (function *fun) final override
   {
-    return flag_loop_unfolding != 0;
+    if (flag_loop_unfolding)
+      return true;
+    /* Without the option, for the loops that "#pragma loopopt unfold" was
+       given for.  */
+    if (optimize && loops_for_fn (fun))
+      for (auto loop : loops_list (fun, 0))
+	if (loop->loopopt & LOOPOPT_UNFOLD)
+	  return true;
+    return false;
   }
 
   unsigned int execute (function *fun) final override

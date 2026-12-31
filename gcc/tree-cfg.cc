@@ -260,6 +260,10 @@ replace_loop_annotate_in_block (basic_block bb, class loop *loop)
 	case annot_expr_maybe_infinite_kind:
 	  loop->finite_p = false;
 	  break;
+	case annot_expr_loopopt_kind:
+	  loop->loopopt
+	    |= (unsigned) tree_to_uhwi (gimple_call_arg (stmt, 2));
+	  break;
 	default:
 	  gcc_unreachable ();
 	}
@@ -311,6 +315,7 @@ replace_loop_annotate (void)
 	    case annot_expr_vector_kind:
 	    case annot_expr_parallel_kind:
 	    case annot_expr_maybe_infinite_kind:
+	    case annot_expr_loopopt_kind:
 	      break;
 	    default:
 	      gcc_unreachable ();
@@ -8558,6 +8563,8 @@ print_loop_info (FILE *file, const class loop *loop, const char *prefix)
     fprintf (file, ", finite_p");
   if (loop->unroll)
     fprintf (file, "\n%sunroll %d", prefix, loop->unroll);
+  if (loop->loopopt)
+    fprintf (file, "\n%sloopopt %#x", prefix, loop->loopopt);
   if (loop->nb_iterations)
     {
       fprintf (file, "\n%sniter ", prefix);

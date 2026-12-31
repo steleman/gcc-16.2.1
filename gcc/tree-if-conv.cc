@@ -124,6 +124,8 @@ along with GCC; see the file COPYING3.  If not see
 #include "tree-vectorizer.h"
 #include "tree-eh.h"
 #include "cgraph.h"
+#include "stringpool.h"
+#include "attribs.h"
 
 /* For lang_hooks.types.type_for_mode.  */
 #include "langhooks.h"
@@ -899,6 +901,23 @@ base_object_writable (tree ref)
    unconditionally read once then we are conditionally writing to memory
    which is defined as read and write and is bound to the definition
    we are seeing.  */
+/* Whether memory that an iteration loads may be stored to in the loop of
+   STMT: with -fstore-loaded-memory, and where "#pragma loopopt
+   unconditional_stores" says so for the loop or for its function.  */
+
+static bool
+store_loaded_memory_p (gimple *stmt)
+{
+  if (flag_store_loaded_memory)
+    return true;
+  basic_block bb = gimple_bb (stmt);
+  if (bb && bb->loop_father
+      && (bb->loop_father->loopopt & LOOPOPT_UNCONDITIONAL_STORES))
+    return true;
+  return lookup_attribute ("loopopt unconditional stores",
+			   DECL_ATTRIBUTES (current_function_decl)) != NULL;
+}
+
 static bool
 ifcvt_memrefs_wont_trap (gimple *stmt, vec<data_reference_p> drs)
 {
@@ -949,7 +968,7 @@ ifcvt_memrefs_wont_trap (gimple *stmt, vec<data_reference_p> drs)
       /* With -fstore-loaded-memory the user has said that memory which an
 	 iteration loads may be stored to: it can be written, and no other
 	 thread writes it meanwhile.  */
-      if (flag_store_loaded_memory && DR_RW_UNCONDITIONALLY (*master_dr))
+      if (store_loaded_memory_p (stmt) && DR_RW_UNCONDITIONALLY (*master_dr))
 	return true;
     }
 

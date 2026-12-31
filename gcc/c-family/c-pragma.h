@@ -228,6 +228,12 @@ extern bool pop_visibility (int);
 
 extern void init_pragma (void);
 
+/* "#pragma loopopt": see the comment in c-pragma.cc.  */
+extern unsigned c_loopopt_take_loop (void);
+extern tree c_loopopt_annotate (tree, unsigned);
+extern void c_loopopt_start_function (tree);
+extern void c_loopopt_finish_function (void);
+
 /* Front-end wrappers for pragma registration.  */
 typedef void (*pragma_handler_1arg)(struct cpp_reader *);
 /* A second pragma handler, which adds a void * argument allowing to pass extra

@@ -1068,8 +1068,17 @@ enum annot_expr_kind {
   annot_expr_vector_kind,
   annot_expr_parallel_kind,
   annot_expr_maybe_infinite_kind,
+  annot_expr_loopopt_kind,
   annot_expr_kind_last
 };
+
+/* What "#pragma loopopt" says about a loop: the data of an annotation of
+   the kind annot_expr_loopopt_kind, and the field loopopt of a loop.  */
+#define LOOPOPT_UNFOLD			1
+#define LOOPOPT_NOUNFOLD		2
+#define LOOPOPT_UNCONDITIONAL_STORES	4
+/* From this bit on: the N of overlap_checks(N), plus one.  */
+#define LOOPOPT_OVERLAP_CHECKS_SHIFT	8
 
 /* The kind of a TREE_CLOBBER_P CONSTRUCTOR node.  Other than _UNDEF, these are
    in roughly sequential order.  */

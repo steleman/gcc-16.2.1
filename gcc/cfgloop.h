@@ -239,6 +239,9 @@ public:
      Other values means unroll with the given unrolling factor.  */
   unsigned short unroll;
 
+  /* What "#pragma loopopt" says about the loop: LOOPOPT_* in tree-core.h.  */
+  unsigned loopopt;
+
   /* If this loop was inlined the main clique of the callee which does
      not need remapping when copying the loop body.  */
   unsigned short owned_clique;

@@ -1120,6 +1120,7 @@ copy_loop_info (class loop *loop, class loop *target)
   target->in_oacc_kernels_region = loop->in_oacc_kernels_region;
   target->finite_p = loop->finite_p;
   target->unroll = loop->unroll;
+  target->loopopt = loop->loopopt;
   target->owned_clique = loop->owned_clique;
 }
 

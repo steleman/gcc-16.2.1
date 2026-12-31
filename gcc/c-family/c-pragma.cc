@@ -53,6 +53,7 @@ struct GTY(()) align_stack {
 static GTY(()) struct align_stack * alignment_stack;
 
 static void handle_pragma_pack (cpp_reader *);
+static void handle_pragma_loopopt (cpp_reader *);
 
 /* If we have a "global" #pragma pack(<n>) in effect when the first
    #pragma pack(push,<n>) is encountered, this stores the value of
@@ -1113,6 +1114,312 @@ handle_pragma_target(cpp_reader *)
     }
 }
 
+/* "#pragma loopopt" turns the loop transformations that have options of
+   their own on or off for one loop, for the loops of one function, or for
+   a region of a file:
+
+     #pragma loopopt <item>...       inside a function: the next loop
+				     outside: the next function definition
+     #pragma loopopt push <item>...  from here to the matching pop
+     #pragma loopopt pop
+
+   The items:
+
+     unfold, nounfold			-floop-unfolding
+     unconditional_stores		-fstore-loaded-memory
+     overlap_checks(N)			-fruntime-overlap-check=N
+     fuse, nofuse			-flto-loop-fusion
+     remap, noremap			-fremap-arrays
+
+   "fuse" and "nofuse" are about a function.  "remap" and "noremap" are
+   about an array: inside a function they are for the next allocation
+   (a call of malloc), outside for those of the next function definition.
+
+   The spelling is shared with Clang, so that a source file needs no
+   #ifdef, and Clang's items are accepted and do nothing here:
+   unroll_remainder(loop|chain|binary|table), unroll_min_trip(N), split,
+   nosplit.
+
+   It is implemented for C.  */
+
+struct loopopt_info
+{
+  /* LOOPOPT_* of tree-core.h.  */
+  unsigned loop;
+  /* 0: nothing said; 1: fuse or remap; 2: nofuse or noremap.  */
+  unsigned char fuse;
+  unsigned char remap;
+};
+
+static vec<loopopt_info> loopopt_regions;
+static loopopt_info loopopt_next_loop, loopopt_next_function;
+static loopopt_info loopopt_cur_function;
+static location_t loopopt_next_loop_loc;
+
+/* What FROM says comes on top of what TO says.  */
+
+static void
+loopopt_add (loopopt_info *to, const loopopt_info &from)
+{
+  const unsigned low = (1u << LOOPOPT_OVERLAP_CHECKS_SHIFT) - 1;
+  if (from.loop & (LOOPOPT_UNFOLD | LOOPOPT_NOUNFOLD))
+    to->loop &= ~(LOOPOPT_UNFOLD | LOOPOPT_NOUNFOLD);
+  if (from.loop & ~low)
+    to->loop &= low;
+  to->loop |= from.loop;
+  if (from.fuse)
+    to->fuse = from.fuse;
+  if (from.remap)
+    to->remap = from.remap;
+}
+
+static bool
+loopopt_any (const loopopt_info &info)
+{
+  return info.loop || info.fuse || info.remap;
+}
+
+static void
+handle_pragma_loopopt (cpp_reader *)
+{
+  location_t loc = input_location;
+  if (c_dialect_cxx ())
+    {
+      warning_at (loc, OPT_Wpragmas,
+		  "%<#pragma loopopt%> is implemented for C only; ignored");
+      return;
+    }
+
+  tree x;
+  enum cpp_ttype t = pragma_lex (&x);
+  /* 0: the next loop or function; 1: push; 2: pop.  */
+  int kind = 0;
+  if (t == CPP_NAME)
+    {
+      if (!strcmp (IDENTIFIER_POINTER (x), "push"))
+	kind = 1;
+      else if (!strcmp (IDENTIFIER_POINTER (x), "pop"))
+	kind = 2;
+      if (kind)
+	t = pragma_lex (&x);
+    }
+
+  loopopt_info info = { 0, 0, 0 };
+  bool any = false;
+  while (t != CPP_EOF)
+    {
+      if (t != CPP_NAME || kind == 2)
+	{
+	  if (kind == 2)
+	    warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
+			"expected nothing after %<pop%>; ignored");
+	  else
+	    warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
+			"expected an item; ignored");
+	  return;
+	}
+      const char *name = IDENTIFIER_POINTER (x);
+      t = pragma_lex (&x);
+      tree arg = NULL_TREE;
+      enum cpp_ttype arg_type = CPP_EOF;
+      if (t == CPP_OPEN_PAREN)
+	{
+	  arg_type = pragma_lex (&arg);
+	  if ((arg_type != CPP_NAME && arg_type != CPP_NUMBER)
+	      || pragma_lex (&x) != CPP_CLOSE_PAREN)
+	    {
+	      warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
+			  "expected an argument in parentheses; ignored");
+	      return;
+	    }
+	  t = pragma_lex (&x);
+	}
+      bool number = (arg_type == CPP_NUMBER
+		     && TREE_CODE (arg) == INTEGER_CST
+		     && tree_fits_uhwi_p (arg)
+		     && tree_to_uhwi (arg) < (1u << 20));
+
+      if (!strcmp (name, "overlap_checks"))
+	{
+	  if (!number)
+	    {
+	      warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
+			  "expected %<overlap_checks(N)%> with N a number; "
+			  "ignored");
+	      return;
+	    }
+	  info.loop |= ((unsigned) tree_to_uhwi (arg) + 1)
+		       << LOOPOPT_OVERLAP_CHECKS_SHIFT;
+	}
+      else if (!strcmp (name, "unroll_remainder"))
+	{
+	  /* Clang's.  */
+	  const char *layout = arg_type == CPP_NAME
+			       ? IDENTIFIER_POINTER (arg) : "";
+	  if (strcmp (layout, "loop") && strcmp (layout, "chain")
+	      && strcmp (layout, "binary") && strcmp (layout, "table"))
+	    {
+	      warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
+			  "expected "
+			  "%<unroll_remainder(loop|chain|binary|table)%>; "
+			  "ignored");
+	      return;
+	    }
+	}
+      else if (!strcmp (name, "unroll_min_trip"))
+	{
+	  /* Clang's.  */
+	  if (!number || tree_to_uhwi (arg) == 0)
+	    {
+	      warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
+			  "expected %<unroll_min_trip(N)%> with N a positive "
+			  "number; ignored");
+	      return;
+	    }
+	}
+      else if (arg_type != CPP_EOF)
+	{
+	  warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
+		      "%qs takes no argument; ignored", name);
+	  return;
+	}
+      else if (!strcmp (name, "unfold"))
+	info.loop |= LOOPOPT_UNFOLD;
+      else if (!strcmp (name, "nounfold"))
+	info.loop |= LOOPOPT_NOUNFOLD;
+      else if (!strcmp (name, "unconditional_stores"))
+	info.loop |= LOOPOPT_UNCONDITIONAL_STORES;
+      else if (!strcmp (name, "fuse"))
+	info.fuse = 1;
+      else if (!strcmp (name, "nofuse"))
+	info.fuse = 2;
+      else if (!strcmp (name, "remap") || !strcmp (name, "noremap"))
+	{
+	  if (kind == 1)
+	    {
+	      warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
+			  "%<remap%> and %<noremap%> cannot be given with "
+			  "%<push%>; ignored");
+	      return;
+	    }
+	  info.remap = name[0] == 'r' ? 1 : 2;
+	}
+      else if (!strcmp (name, "split") || !strcmp (name, "nosplit"))
+	/* Clang's.  */
+	;
+      else
+	{
+	  warning_at (loc, OPT_Wpragmas,
+		      "unknown item %qs in %<#pragma loopopt%>; ignored", name);
+	  return;
+	}
+      any = true;
+    }
+  if (kind != 2 && !any)
+    {
+      warning_at (loc, OPT_Wpragmas,
+		  "malformed %<#pragma loopopt%>: expected an item; ignored");
+      return;
+    }
+
+  if (kind == 2)
+    {
+      if (loopopt_regions.is_empty ())
+	warning_at (loc, OPT_Wpragmas, "%<#pragma loopopt pop%> without a "
+		    "matching %<push%>; ignored");
+      else
+	loopopt_regions.pop ();
+    }
+  else if (kind == 1)
+    {
+      loopopt_info region = { 0, 0, 0 };
+      if (!loopopt_regions.is_empty ())
+	region = loopopt_regions.last ();
+      loopopt_add (&region, info);
+      loopopt_regions.safe_push (region);
+    }
+  else if (current_function_decl)
+    {
+      /* The next loop; for an array, the next allocation.  */
+      if (info.remap)
+	loopopt_note_remap_pragma (loc, info.remap, current_function_decl,
+				   false);
+      info.remap = 0;
+      if (loopopt_any (loopopt_next_loop))
+	warning_at (loopopt_next_loop_loc, OPT_Wpragmas, "%<#pragma loopopt%> "
+		    "is not followed by a loop in this function; ignored");
+      loopopt_next_loop = info;
+      loopopt_next_loop_loc = loc;
+    }
+  else
+    loopopt_add (&loopopt_next_function, info);
+}
+
+/* A loop statement begins: what "#pragma loopopt" says about it.  */
+
+unsigned
+c_loopopt_take_loop (void)
+{
+  loopopt_info info = { 0, 0, 0 };
+  if (!loopopt_regions.is_empty ())
+    info = loopopt_regions.last ();
+  loopopt_add (&info, loopopt_cur_function);
+  loopopt_add (&info, loopopt_next_loop);
+  loopopt_next_loop = { 0, 0, 0 };
+  return info.loop;
+}
+
+/* COND is the condition of a loop that was given LOOPOPT.  */
+
+tree
+c_loopopt_annotate (tree cond, unsigned loopopt)
+{
+  if (loopopt && cond && cond != error_mark_node)
+    cond = build3 (ANNOTATE_EXPR, TREE_TYPE (cond), cond,
+		   build_int_cst (integer_type_node, annot_expr_loopopt_kind),
+		   build_int_cst (integer_type_node, loopopt));
+  return cond;
+}
+
+/* The definition of FNDECL begins.  */
+
+void
+c_loopopt_start_function (tree fndecl)
+{
+  loopopt_cur_function = { 0, 0, 0 };
+  if (!loopopt_regions.is_empty ())
+    loopopt_cur_function = loopopt_regions.last ();
+  loopopt_add (&loopopt_cur_function, loopopt_next_function);
+  loopopt_next_function = { 0, 0, 0 };
+
+  const char *attr = NULL;
+  if (loopopt_cur_function.fuse)
+    {
+      attr = loopopt_cur_function.fuse == 1 ? "loopopt fuse" : "loopopt nofuse";
+      DECL_ATTRIBUTES (fndecl)
+	= tree_cons (get_identifier (attr), NULL_TREE, DECL_ATTRIBUTES (fndecl));
+    }
+  if (loopopt_cur_function.loop & LOOPOPT_UNCONDITIONAL_STORES)
+    DECL_ATTRIBUTES (fndecl)
+      = tree_cons (get_identifier ("loopopt unconditional stores"), NULL_TREE,
+		   DECL_ATTRIBUTES (fndecl));
+  if (loopopt_cur_function.remap)
+    loopopt_note_remap_pragma (UNKNOWN_LOCATION, loopopt_cur_function.remap,
+			       fndecl, true);
+}
+
+/* The definition of a function ends.  */
+
+void
+c_loopopt_finish_function (void)
+{
+  if (loopopt_any (loopopt_next_loop))
+    warning_at (loopopt_next_loop_loc, OPT_Wpragmas, "%<#pragma loopopt%> is "
+		"not followed by a loop in this function; ignored");
+  loopopt_next_loop = { 0, 0, 0 };
+  loopopt_cur_function = { 0, 0, 0 };
+}
+
 /* Handle #pragma GCC optimize to set optimization options.  */
 static void
 handle_pragma_optimize (cpp_reader *)
@@ -1828,6 +2135,8 @@ init_pragma (void)
   if (!flag_preprocess_only)
     cpp_register_deferred_pragma (parse_in, "GCC", "novector", PRAGMA_NOVECTOR,
 				  false, false);
+
+  c_register_pragma_with_expansion (0, "loopopt", handle_pragma_loopopt);
 
 #ifdef HANDLE_PRAGMA_PACK_WITH_EXPANSION
   c_register_pragma_with_expansion (0, "pack", handle_pragma_pack);

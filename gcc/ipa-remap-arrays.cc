@@ -131,7 +131,7 @@ struct site
 class remapper
 {
 public:
-  bool run (cgraph_node *node, gcall *seed);
+  bool run (cgraph_node *node, gcall *seed, bool only_marked);
   hash_set<gimple *> seeds;
 
 private:
@@ -1392,10 +1392,27 @@ remapper::rewrite ()
 }
 
 bool
-remapper::run (cgraph_node *node, gcall *seed)
+remapper::run (cgraph_node *node, gcall *seed, bool only_marked)
 {
   if (!add_seed (node, seed) || !close () || !plan ())
     return false;
+  /* "#pragma loopopt noremap" on one of the allocations of the array keeps
+     it as it is, and where some array of the program has "remap", only
+     those that have it are taken.  */
+  bool remap = false, noremap = false;
+  for (gimple *s : seeds)
+    if (gcall *call = dyn_cast <gcall *> (s))
+      {
+	remap |= gimple_call_loopopt_remap (call) == 1;
+	noremap |= gimple_call_loopopt_remap (call) == 2;
+      }
+  if (noremap || (only_marked && !remap))
+    {
+      if (dump_file)
+	fprintf (dump_file, "remap-arrays: left as it is by "
+		 "\"#pragma loopopt\"\n");
+      return false;
+    }
   if (dump_file)
     fprintf (dump_file, "remap-arrays: %u allocation(s) of "
 	     HOST_WIDE_INT_PRINT_DEC " bytes: " HOST_WIDE_INT_PRINT_DEC
@@ -1430,13 +1447,17 @@ ipa_remap_arrays ()
 				  (node, as_a <gcall *> (gsi_stmt (gsi))));
     }
 
+  bool only_marked = false;
+  for (auto &c : candidates)
+    only_marked |= gimple_call_loopopt_remap (c.second) == 1;
+
   hash_set<gimple *> done;
   for (auto &c : candidates)
     {
       if (done.contains (c.second))
 	continue;
       remapper r;
-      r.run (c.first, c.second);
+      r.run (c.first, c.second, only_marked);
       for (gimple *s : r.seeds)
 	done.add (s);
       done.add (c.second);

@@ -11022,6 +11022,7 @@ start_function (struct c_declspecs *declspecs, struct c_declarator *declarator,
      use the old decl.  */
 
   current_function_decl = pushdecl (decl1);
+  c_loopopt_start_function (current_function_decl);
 
   if (tree access = build_attr_access_from_parms (parms, false))
     decl_attributes (&current_function_decl, access, ATTR_FLAG_INTERNAL,
@@ -11558,6 +11559,8 @@ void
 finish_function (location_t end_loc)
 {
   tree fndecl = current_function_decl;
+
+  c_loopopt_finish_function ();
 
   if (c_dialect_objc ())
     objc_finish_function ();

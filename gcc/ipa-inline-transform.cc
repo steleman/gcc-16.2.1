@@ -55,6 +55,8 @@ along with GCC; see the file COPYING3.  If not see
 #include "ipa-modref.h"
 #include "symtab-thunks.h"
 #include "symtab-clones.h"
+#include "stringpool.h"
+#include "attribs.h"
 
 int ncalls_inlined;
 int nfunctions_inlined;
@@ -350,6 +352,15 @@ inline_call (struct cgraph_edge *e, bool update_original,
   to = e->caller;
   if (to->inlined_to)
     to = to->inlined_to;
+  /* What "#pragma loopopt" says of the loops of a function goes with them
+     into the function that they are inlined into.  */
+  for (const char *name : { "loopopt fuse", "loopopt nofuse",
+			    "loopopt unconditional stores" })
+    if (lookup_attribute (name, DECL_ATTRIBUTES (callee->decl))
+	&& !lookup_attribute (name, DECL_ATTRIBUTES (to->decl)))
+      DECL_ATTRIBUTES (to->decl)
+	= tree_cons (get_identifier (name), NULL_TREE,
+		     DECL_ATTRIBUTES (to->decl));
 
   /* In case callee has AFDO profile but caller has GLOBAL0 we need
      to re-scale it so it can have non-zero AFDO profile.  */

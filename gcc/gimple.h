@@ -142,6 +142,9 @@ enum gf_mask {
     GF_CALL_ALLOCA_FOR_VAR	= 1 << 5,
     GF_CALL_INTERNAL		= 1 << 6,
     GF_CALL_CTRL_ALTERING       = 1 << 7,
+    /* "#pragma loopopt remap" and "noremap" on an allocation.  */
+    GF_CALL_LOOPOPT_REMAP	= 1 << 8,
+    GF_CALL_LOOPOPT_NOREMAP	= 1 << 14,
     GF_CALL_MUST_TAIL_CALL	= 1 << 9,
     GF_CALL_BY_DESCRIPTOR	= 1 << 10,
     GF_CALL_NOCF_CHECK		= 1 << 11,
@@ -3078,6 +3081,16 @@ inline bool
 gimple_call_nocf_check_p (const gcall *gs)
 {
   return (gs->subcode & GF_CALL_NOCF_CHECK) != 0;
+}
+
+/* What "#pragma loopopt" says of the allocation S: 1 for "remap", 2 for
+   "noremap", 0 for nothing.  */
+
+inline int
+gimple_call_loopopt_remap (const gcall *s)
+{
+  return ((s->subcode & GF_CALL_LOOPOPT_NOREMAP) ? 2
+	  : (s->subcode & GF_CALL_LOOPOPT_REMAP) ? 1 : 0);
 }
 
 /* Mark statement GS as nocf_check call.  */

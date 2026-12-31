@@ -377,6 +377,62 @@ gimple_build_call_internal_vec (enum internal_fn fn, const vec<tree> &args)
 }
 
 
+/* The "#pragma loopopt remap" and "noremap" of the translation unit, in
+   the order of the source.  Functions are made GIMPLE at its end, so they
+   are kept until then.  */
+
+struct loopopt_remap_pragma
+{
+  location_t loc;
+  tree fndecl;
+  int kind;
+  bool whole_function;
+  bool used;
+};
+
+static vec<loopopt_remap_pragma> loopopt_remap_pragmas;
+
+void
+loopopt_note_remap_pragma (location_t loc, int kind, tree fndecl,
+			   bool whole_function)
+{
+  loopopt_remap_pragma p = { loc, fndecl, kind, whole_function, false };
+  loopopt_remap_pragmas.safe_push (p);
+}
+
+/* CALL, at LOC, allocates memory.  Give it what the nearest pragma in front
+   of it in its function says, if no allocation has taken that yet, and
+   otherwise what was said for the whole function.  */
+
+static void
+loopopt_mark_allocation (gcall *call, location_t loc)
+{
+  loopopt_remap_pragma *next = NULL, *whole = NULL;
+  for (loopopt_remap_pragma &p : loopopt_remap_pragmas)
+    {
+      if (p.fndecl != current_function_decl)
+	continue;
+      if (p.whole_function)
+	whole = &p;
+      else if (!p.used
+	       && loc != UNKNOWN_LOCATION
+	       && linemap_location_before_p (line_table, p.loc, loc))
+	next = &p;
+    }
+  int kind = 0;
+  if (next)
+    {
+      next->used = true;
+      kind = next->kind;
+    }
+  else if (whole)
+    kind = whole->kind;
+  if (kind == 1)
+    call->subcode |= GF_CALL_LOOPOPT_REMAP;
+  else if (kind == 2)
+    call->subcode |= GF_CALL_LOOPOPT_NOREMAP;
+}
+
 /* Build a GIMPLE_CALL statement from CALL_EXPR T.  Note that T is
    assumed to be in GIMPLE form already.  Minimal checking is done of
    this fact.  */
@@ -429,6 +485,10 @@ gimple_build_call_from_tree (tree t, tree fnptrtype)
 				    & ECF_XTHROW);
   gimple_call_set_by_descriptor (call, CALL_EXPR_BY_DESCRIPTOR (t));
   copy_warning (call, t);
+  if (!loopopt_remap_pragmas.is_empty ()
+      && fndecl
+      && fndecl_built_in_p (fndecl, BUILT_IN_MALLOC))
+    loopopt_mark_allocation (call, EXPR_LOCATION (t));
 
   if (fnptrtype)
     {

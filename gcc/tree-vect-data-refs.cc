@@ -251,8 +251,13 @@ vect_get_smallest_scalar_type (stmt_vec_info stmt_info, tree scalar_type)
    vect-max-version-for-alias-checks.  */
 
 static unsigned
-vect_max_alias_checks (void)
+vect_max_alias_checks (loop_vec_info loop_vinfo)
 {
+  /* "#pragma loopopt overlap_checks(N)" comes first.  */
+  unsigned said = (LOOP_VINFO_LOOP (loop_vinfo)->loopopt
+		   >> LOOPOPT_OVERLAP_CHECKS_SHIFT);
+  if (said)
+    return said - 1;
   if (flag_runtime_overlap_check >= 0)
     return flag_runtime_overlap_check;
   return param_vect_max_version_for_alias_checks;
@@ -263,7 +268,7 @@ vect_mark_for_runtime_alias_test (ddr_p ddr, loop_vec_info loop_vinfo)
 {
   class loop *loop = LOOP_VINFO_LOOP (loop_vinfo);
 
-  if (vect_max_alias_checks () == 0)
+  if (vect_max_alias_checks (loop_vinfo) == 0)
     return opt_result::failure_at (vect_location,
 				   "will not create alias checks, as"
 				   " -fruntime-overlap-check= or"
@@ -4468,8 +4473,10 @@ vect_prune_runtime_alias_test_list (loop_vec_info loop_vinfo)
 		     may_alias_ddrs.length (), count);
   /* A number that was asked for with -fruntime-overlap-check= is taken as
      it is; the default is lower with the cheap cost model.  */
-  unsigned limit = vect_max_alias_checks ();
+  unsigned limit = vect_max_alias_checks (loop_vinfo);
   if (flag_runtime_overlap_check < 0
+      && !(LOOP_VINFO_LOOP (loop_vinfo)->loopopt
+	   >> LOOPOPT_OVERLAP_CHECKS_SHIFT)
       && loop_cost_model (LOOP_VINFO_LOOP (loop_vinfo)) == VECT_COST_MODEL_CHEAP)
     limit = limit * 6 / 10;
   if (count > limit)

@@ -7197,4 +7197,10 @@ extern bool disjoint_version_decls (tree, tree);
 /* Checks if two overlapping decls are not mergeable.  */
 extern bool diagnose_versioned_decls (tree, tree);
 
+/* "#pragma loopopt remap" (KIND 1) or "noremap" (KIND 2) was seen at LOC in
+   the function FNDECL: for the next allocation after it, or with
+   WHOLE_FUNCTION for every allocation of the function.  In gimple.cc.  */
+extern void loopopt_note_remap_pragma (location_t loc, int kind, tree fndecl,
+				       bool whole_function);
+
 #endif  /* GCC_TREE_H  */

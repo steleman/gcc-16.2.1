@@ -10778,6 +10778,64 @@ loop is unrolled or not will be determined by target costing.  The resulting
 vectorized loop may still be unrolled more in later passes depending on the
 target costing.
 
+
+@cindex pragma loopopt
+@item #pragma loopopt @var{item}@dots{}
+@itemx #pragma loopopt push @var{item}@dots{}
+@itemx #pragma loopopt pop
+
+This pragma turns loop transformations that have options of their own on
+or off for one loop, for the loops of one function, or for a region of a
+file.  Inside a function the first form applies to the @code{for},
+@code{while} or @code{do} loop that follows; outside a function it applies
+to the next function that is defined and to every loop in it.  The second
+and third forms mark a region; regions nest.  The pragma is implemented
+for C.
+
+The items are:
+
+@table @code
+@item unfold
+@itemx nounfold
+Peel the first iterations of the loop as @option{-floop-unfolding} does,
+or do not.
+@item unconditional_stores
+For the loop, or for the loops of the function, what
+@option{-fstore-loaded-memory} says for the whole translation unit.  The
+caution given for that option applies.
+@item overlap_checks(@var{n})
+The number of run-time tests for overlap that the vectorizer may give the
+loop, as @option{-fruntime-overlap-check=@var{n}}.
+@item fuse
+@itemx nofuse
+For a function: with @option{-flto-loop-fusion}, a function with
+@code{nofuse} keeps its loops apart, and if some function of the program
+has @code{fuse}, only the functions that have it are taken.
+@item remap
+@itemx noremap
+For an array: inside a function the pragma applies to the next call of
+@code{malloc}, outside to those of the next function.  With
+@option{-fremap-arrays}, an array with @code{noremap} on one of its
+allocations is left as it is, and if some allocation of the program has
+@code{remap}, only the arrays that have it are laid out again.  These two
+items cannot be given with @code{push}.
+@end table
+
+The spelling is shared with Clang, and the items that only Clang acts on
+are accepted and ignored: @code{unroll_remainder(@var{layout})},
+@code{unroll_min_trip(@var{n})}, @code{split} and @code{nosplit}.  A
+pragma that is not understood is ignored with a warning
+(@option{-Wpragmas}).
+
+@smallexample
+void scale (double *x, int n)
+@{
+#pragma loopopt unfold overlap_checks(32)
+  for (int i = 0; i < n; i++)
+    x[i] *= 2.0;
+@}
+@end smallexample
+
 @end table
 
 @node Thread-Local

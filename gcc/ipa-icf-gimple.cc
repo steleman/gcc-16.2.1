@@ -554,6 +554,8 @@ func_checker::compare_loops (basic_block bb1, basic_block bb2)
     return return_false_with_msg ("finite_p");
   if (l1->unroll != l2->unroll)
     return return_false_with_msg ("unroll");
+  if (l1->loopopt != l2->loopopt)
+    return return_false_with_msg ("loopopt");
   if (!compare_variable_decl (l1->simduid, l2->simduid))
     return return_false_with_msg ("simduid");
   if ((l1->any_upper_bound != l2->any_upper_bound)
@@ -720,7 +722,8 @@ func_checker::compare_gimple_call (gcall *s1, gcall *s2)
       || gimple_call_from_new_or_delete (s1) != gimple_call_from_new_or_delete (s2)
       || gimple_call_va_arg_pack_p (s1) != gimple_call_va_arg_pack_p (s2)
       || gimple_call_alloca_for_var_p (s1) != gimple_call_alloca_for_var_p (s2)
-      || gimple_call_must_tail_p (s1) != gimple_call_must_tail_p (s2))
+      || gimple_call_must_tail_p (s1) != gimple_call_must_tail_p (s2)
+      || gimple_call_loopopt_remap (s1) != gimple_call_loopopt_remap (s2))
     return false;
 
   unsigned check_arg_types_from = 0;

@@ -78,6 +78,9 @@ along with GCC; see the file COPYING3.  If not see
 #include "tree-ssa-alias.h"
 #include "tree-dfa.h"
 #include "tree-eh.h"
+#include "cgraph.h"
+#include "stringpool.h"
+#include "attribs.h"
 
 namespace {
 
@@ -556,6 +559,24 @@ public:
 
   unsigned int execute (function *fun) final override
   {
+    /* "#pragma loopopt nofuse" keeps the loops of a function apart, and
+       where some function of the program has "fuse", only those that have
+       it are taken.  */
+    if (lookup_attribute ("loopopt nofuse", DECL_ATTRIBUTES (fun->decl)))
+      return 0;
+    static int selected = -1;
+    if (selected < 0)
+      {
+	selected = 0;
+	cgraph_node *node;
+	FOR_EACH_FUNCTION (node)
+	  if (lookup_attribute ("loopopt fuse", DECL_ATTRIBUTES (node->decl)))
+	    selected = 1;
+      }
+    if (selected
+	&& !lookup_attribute ("loopopt fuse", DECL_ATTRIBUTES (fun->decl)))
+      return 0;
+
     loop_optimizer_init (LOOPS_NORMAL | LOOPS_HAVE_RECORDED_EXITS);
     unsigned fused = 0;
     if (number_of_loops (fun) > 2)

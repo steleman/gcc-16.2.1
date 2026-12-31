@@ -9003,6 +9003,7 @@ c_parser_while_statement (c_parser *parser, bool ivdep, unsigned short unroll,
   tree block, cond, body;
   unsigned char save_in_statement;
   location_t loc;
+  unsigned loopopt = c_loopopt_take_loop ();
   gcc_assert (c_parser_next_token_is_keyword (parser, RID_WHILE));
   token_indent_info while_tinfo
     = get_token_indent_info (c_parser_peek_token (parser));
@@ -9020,6 +9021,7 @@ c_parser_while_statement (c_parser *parser, bool ivdep, unsigned short unroll,
   block = c_begin_compound_stmt (flag_isoc99);
   loc = c_parser_peek_token (parser)->location;
   cond = c_parser_paren_condition (parser);
+  cond = c_loopopt_annotate (cond, loopopt);
   if (ivdep && cond != error_mark_node)
     cond = build3 (ANNOTATE_EXPR, TREE_TYPE (cond), cond,
 		   build_int_cst (integer_type_node,
@@ -9084,6 +9086,7 @@ c_parser_do_statement (c_parser *parser, bool ivdep, unsigned short unroll,
   tree block, cond, body;
   unsigned char save_in_statement;
   location_t loc;
+  unsigned loopopt = c_loopopt_take_loop ();
   gcc_assert (c_parser_next_token_is_keyword (parser, RID_DO));
   tree loop_name;
   int num_names = c_get_loop_names (before_labels, false, &loop_name);
@@ -9119,6 +9122,7 @@ c_parser_do_statement (c_parser *parser, bool ivdep, unsigned short unroll,
       c_release_loop_names (num_names);
     }
   cond = c_parser_paren_condition (parser);
+  cond = c_loopopt_annotate (cond, loopopt);
   if (ivdep && cond != error_mark_node)
     cond = build3 (ANNOTATE_EXPR, TREE_TYPE (cond), cond,
 		   build_int_cst (integer_type_node,
@@ -9217,6 +9221,7 @@ c_parser_for_statement (c_parser *parser, bool ivdep, unsigned short unroll,
   location_t loc = c_parser_peek_token (parser)->location;
   location_t for_loc = loc;
   bool is_foreach_statement = false;
+  unsigned loopopt = c_loopopt_take_loop ();
   gcc_assert (c_parser_next_token_is_keyword (parser, RID_FOR));
   token_indent_info for_tinfo
     = get_token_indent_info (c_parser_peek_token (parser));
@@ -9361,6 +9366,7 @@ c_parser_for_statement (c_parser *parser, bool ivdep, unsigned short unroll,
 	      c_parser_skip_until_found (parser, CPP_SEMICOLON,
 					 "expected %<;%>");
 	    }
+	  cond = c_loopopt_annotate (cond, loopopt);
 	  if (ivdep && cond != error_mark_node)
 	    cond = build3 (ANNOTATE_EXPR, TREE_TYPE (cond), cond,
 			   build_int_cst (integer_type_node,
