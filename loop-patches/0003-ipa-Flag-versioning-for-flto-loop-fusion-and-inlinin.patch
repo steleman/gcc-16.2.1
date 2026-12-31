@@ -1,0 +1,1255 @@
+From 1dddfdeca5d69b78887c95d7c52463c785550e6a Mon Sep 17 00:00:00 2001
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Date: Wed, 30 Dec 2026 05:31:00 -0500
+Subject: [PATCH] ipa: Flag versioning for -flto-loop-fusion, and inlining of
+ loop routines
+
+Second part of fusing the loops of routines that are called in a row.
+
+A new late IPA pass, flag-versioning.  A function that tests global flags
+(static integer variables that are only loaded and stored whole) gets a
+second version for the case in which the flags have the values they were
+initialized with.  In the version the tests are folded and what they
+guard is gone.  It is kept only if nothing left in it can store one of
+the flags, itself or through what it calls; a call to code outside is
+taken to store what the functions that are visible outside or whose
+address is taken may store.  A function with at least two loops then
+begins by testing the flags and calls its version if they are unset;
+versions call the versions of what they call, and a call to one that only
+returns a constant is replaced by the constant.
+
+The inliner, with the option: a function summary now records whether the
+function has a loop of its own, and a routine that has one and is within
+--param max-inline-insns-auto (60 with the option) is inlined wherever it
+is called, without regard to the limits on the growth of the caller and
+of the unit.  The earlier rule that kept a small function with several
+callers small stays; the limits themselves are no longer raised.
+
+On libquantum 0.2.4 with -flto-partition=one the gates are inlined at 359
+call sites and six functions enter a version; the versions of test_sum
+and muxfa_inv make no calls.  The output is unchanged.  The executable
+grows from 48 KB to 135 KB.  Nothing is fused yet.
+
+gcc/ChangeLog:
+
+	* ipa-flag-versioning.cc: New file.
+	* Makefile.in (OBJS): Add ipa-flag-versioning.o.
+	* passes.def: Add pass_ipa_flag_versioning.
+	* tree-pass.h (make_pass_ipa_flag_versioning): Declare.
+	* timevar.def (TV_IPA_FLAG_VERSIONING): New.
+	* ipa-fnsummary.h (ipa_fn_summary::has_loop): New field.
+	* ipa-fnsummary.cc (analyze_function_body): Set it.
+	(inline_read_section, ipa_fn_summary_write): Stream it.
+	* ipa-inline.cc (fusion_routine_p): New function.
+	(caller_growth_limits, inline_small_functions): Use it.
+	* opts.cc (finish_options): Only raise max-inline-insns-auto.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.dg/ipa/flag-versioning-1.c: New test.
+
+Assisted-by: Claude Code (Fable 5.2)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ gcc/Makefile.in                              |   1 +
+ gcc/ipa-flag-versioning.cc                   | 927 +++++++++++++++++++
+ gcc/ipa-fnsummary.cc                         |   4 +
+ gcc/ipa-fnsummary.h                          |   7 +-
+ gcc/ipa-inline.cc                            |  24 +-
+ gcc/opts.cc                                  |   6 +-
+ gcc/passes.def                               |   1 +
+ gcc/testsuite/gcc.dg/ipa/flag-versioning-1.c |  65 ++
+ gcc/timevar.def                              |   1 +
+ gcc/tree-pass.h                              |   1 +
+ 10 files changed, 1029 insertions(+), 8 deletions(-)
+ create mode 100644 gcc/ipa-flag-versioning.cc
+ create mode 100644 gcc/testsuite/gcc.dg/ipa/flag-versioning-1.c
+
+diff --git a/gcc/Makefile.in b/gcc/Makefile.in
+index 1ccdbc68b..a460e4bb8 100644
+--- a/gcc/Makefile.in
++++ b/gcc/Makefile.in
+@@ -1598,6 +1598,7 @@ OBJS = \
+ 	ipa-reference.o \
+ 	ipa-ref.o \
+ 	ipa-utils.o \
++	ipa-flag-versioning.o \
+ 	ipa-remap-arrays.o \
+ 	ipa-strub.o \
+ 	ipa.o \
+diff --git a/gcc/ipa-flag-versioning.cc b/gcc/ipa-flag-versioning.cc
+new file mode 100644
+index 000000000..dfb0d1a6d
+--- /dev/null
++++ b/gcc/ipa-flag-versioning.cc
+@@ -0,0 +1,927 @@
++/* A version of a function for global flags that are unset.
++   Copyright (C) 2026 Free Software Foundation, Inc.
++
++This file is part of GCC.
++
++GCC is free software; you can redistribute it and/or modify it under
++the terms of the GNU General Public License as published by the Free
++Software Foundation; either version 3, or (at your option) any later
++version.
++
++GCC is distributed in the hope that it will be useful, but WITHOUT ANY
++WARRANTY; without even the implied warranty of MERCHANTABILITY or
++FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
++for more details.
++
++You should have received a copy of the GNU General Public License
++along with GCC; see the file COPYING3.  If not see
++<http://www.gnu.org/licenses/>.  */
++
++/* A program often tests global flags that are almost never set: is
++   tracing on, is error correction on, is a fault being simulated.  A
++   function that calls several small routines, each of which tests such
++   flags around its loop, has after inlining a row of loops with tests and
++   rarely made calls between them, and those keep the loops apart.
++
++   This pass, part of -flto-loop-fusion, makes a second version of such a
++   function for the case in which the flags have the values they were
++   initialized with, and enters it when they do.  In the version the tests
++   are folded and what they guard is gone.
++
++   A flag is a static variable of an integer type whose address is not
++   taken: it is only loaded and stored whole, by name, so every store to
++   it is known.  The version is right as long as the flags keep their
++   values while it runs, and is kept only if nothing that is left in it
++   can store one of them, itself or through what it calls.  A call to code
++   outside can only store a flag by calling back in, through a function
++   that is visible outside or whose address is taken.
++
++   It is a late IPA pass: with -flto it sees one partition, and treats a
++   variable or function that another partition shares as visible
++   outside.  */
++
++#define INCLUDE_MAP
++#define INCLUDE_SET
++#define INCLUDE_FUNCTIONAL
++#include "config.h"
++#include "system.h"
++#include "coretypes.h"
++#include "backend.h"
++#include "tree.h"
++#include "gimple.h"
++#include "tree-pass.h"
++#include "ssa.h"
++#include "cgraph.h"
++#include "fold-const.h"
++#include "gimple-iterator.h"
++#include "gimple-fold.h"
++#include "gimple-walk.h"
++#include "gimple-pretty-print.h"
++#include "tree-cfg.h"
++#include "tree-cfgcleanup.h"
++#include "tree-dfa.h"
++#include "tree-into-ssa.h"
++#include "tree-ssa.h"
++#include "cfgloop.h"
++#include "cfganal.h"
++#include "cfghooks.h"
++#include "builtins.h"
++#include "diagnostic-core.h"
++#include "tree-inline.h"
++
++namespace {
++
++typedef std::set<tree> flag_set;
++
++/* What a function may do to the flags.  */
++
++struct effects
++{
++  flag_set stores;
++  /* It makes a call that may come back into the program anywhere that the
++     outside can.  */
++  bool outside = false;
++};
++
++class flag_versioning
++{
++public:
++  unsigned run ();
++
++private:
++  void find_flags ();
++  void find_effects ();
++  bool call_stores (cgraph_node *node, gcall *call, flag_set *stores);
++  flag_set stores_of (cgraph_node *node);
++  cgraph_node *make_version (cgraph_node *node, const flag_set &assumed,
++			     flag_set *bad);
++  bool version (cgraph_node *node);
++  void enter (cgraph_node *node, cgraph_node *fast, const flag_set &assumed);
++
++  flag_set flags;
++  std::map<cgraph_node *, effects> effects_of;
++  flag_set outside_stores;
++  std::map<cgraph_node *, std::pair<cgraph_node *, flag_set> > versions;
++  unsigned made = 0;
++};
++
++static bool
++has_body_here (cgraph_node *node)
++{
++  return (node->has_gimple_body_p () && !node->in_other_partition
++	  && !node->inlined_to && !node->alias && !node->thunk);
++}
++
++/* A static variable that could be a flag.  */
++
++static bool
++candidate_p (tree t)
++{
++  if (!VAR_P (t) || !is_global_var (t) || !INTEGRAL_TYPE_P (TREE_TYPE (t))
++      || TREE_THIS_VOLATILE (t) || DECL_EXTERNAL (t) || TREE_READONLY (t)
++      || DECL_THREAD_LOCAL_P (t))
++    return false;
++  varpool_node *v = varpool_node::get (t);
++  return (v && !v->externally_visible && !v->used_from_other_partition
++	  && !v->in_other_partition && !v->force_output && !v->alias
++	  && v->definition);
++}
++
++/* What a flag was initialized with.  */
++
++static tree
++initial_value (tree flag)
++{
++  tree init = DECL_INITIAL (flag);
++  if (init && TREE_CODE (init) == INTEGER_CST)
++    return fold_convert (TREE_TYPE (flag), init);
++  return build_zero_cst (TREE_TYPE (flag));
++}
++
++struct mention_info
++{
++  std::map<tree, unsigned> *counts;
++};
++
++static tree
++count_mentions (tree *tp, int *, void *data)
++{
++  walk_stmt_info *wi = (walk_stmt_info *) data;
++  mention_info *mi = (mention_info *) wi->info;
++  if (VAR_P (*tp) && is_global_var (*tp))
++    (*mi->counts)[*tp]++;
++  return NULL_TREE;
++}
++
++/* The flag that STMT loads whole, if it does.  */
++
++static tree
++loaded_flag (gimple *stmt)
++{
++  if (gimple_assign_single_p (stmt)
++      && VAR_P (gimple_assign_rhs1 (stmt))
++      && TREE_CODE (gimple_assign_lhs (stmt)) == SSA_NAME)
++    return gimple_assign_rhs1 (stmt);
++  return NULL_TREE;
++}
++
++/* The flag that STMT stores whole, if it does.  */
++
++static tree
++stored_flag (gimple *stmt)
++{
++  if (gimple_assign_single_p (stmt) && VAR_P (gimple_assign_lhs (stmt))
++      && is_gimple_val (gimple_assign_rhs1 (stmt)))
++    return gimple_assign_lhs (stmt);
++  return NULL_TREE;
++}
++
++void
++flag_versioning::find_flags ()
++{
++  flag_set not_flags;
++  cgraph_node *node;
++  FOR_EACH_DEFINED_FUNCTION (node)
++    {
++      if (!has_body_here (node))
++	continue;
++      basic_block bb;
++      FOR_EACH_BB_FN (bb, DECL_STRUCT_FUNCTION (node->decl))
++	for (gimple_stmt_iterator gsi = gsi_start_bb (bb); !gsi_end_p (gsi);
++	     gsi_next (&gsi))
++	  {
++	    gimple *stmt = gsi_stmt (gsi);
++	    if (is_gimple_debug (stmt))
++	      continue;
++	    std::map<tree, unsigned> counts;
++	    mention_info mi = { &counts };
++	    walk_stmt_info wi;
++	    memset (&wi, 0, sizeof (wi));
++	    wi.info = &mi;
++	    walk_gimple_op (stmt, count_mentions, &wi);
++	    tree simple = loaded_flag (stmt);
++	    if (!simple)
++	      simple = stored_flag (stmt);
++	    for (auto &c : counts)
++	      if (c.first == simple && c.second == 1 && candidate_p (simple))
++		flags.insert (simple);
++	      else
++		not_flags.insert (c.first);
++	  }
++    }
++  for (tree t : not_flags)
++    flags.erase (t);
++}
++
++/* Is the address of NODE given to something that may call it while the
++   program runs on?  A function that is only registered to be called when
++   the program exits is not.  */
++
++static bool
++address_goes_outside (cgraph_node *node)
++{
++  if (!node->address_taken)
++    return false;
++  ipa_ref *ref;
++  for (unsigned i = 0; node->iterate_referring (i, ref); i++)
++    {
++      if (ref->use != IPA_REF_ADDR)
++	continue;
++      gcall *call = ref->stmt ? dyn_cast <gcall *> (ref->stmt) : NULL;
++      tree callee = call ? gimple_call_fndecl (call) : NULL_TREE;
++      if (!callee || !DECL_NAME (callee)
++	  || (strcmp (IDENTIFIER_POINTER (DECL_NAME (callee)), "atexit") != 0
++	      && strcmp (IDENTIFIER_POINTER (DECL_NAME (callee)),
++			 "at_quick_exit") != 0))
++	return true;
++    }
++  return false;
++}
++
++/* A call to something outside the program that cannot come back into it.  */
++
++static bool
++cannot_reenter (gcall *call)
++{
++  if (gimple_call_noreturn_p (call))
++    return true;
++  if (gimple_call_internal_p (call))
++    return true;
++  tree fndecl = gimple_call_fndecl (call);
++  if (!fndecl)
++    return false;
++  /* A function that is given a function may call it.  */
++  for (unsigned i = 0; i < gimple_call_num_args (call); ++i)
++    {
++      tree arg = gimple_call_arg (call, i);
++      if (TREE_CODE (arg) == ADDR_EXPR
++	  && TREE_CODE (TREE_OPERAND (arg, 0)) == FUNCTION_DECL)
++	return false;
++    }
++  return fndecl_built_in_p (fndecl, BUILT_IN_NORMAL);
++}
++
++/* The function that CALL calls, if its body is here.  */
++
++static cgraph_node *
++called_here (gcall *call)
++{
++  tree fndecl = gimple_call_fndecl (call);
++  cgraph_node *callee = fndecl ? cgraph_node::get (fndecl) : NULL;
++  if (callee)
++    callee = callee->ultimate_alias_target ();
++  return callee && has_body_here (callee) ? callee : NULL;
++}
++
++void
++flag_versioning::find_effects ()
++{
++  std::map<cgraph_node *, std::set<cgraph_node *> > callees;
++  cgraph_node *node;
++  FOR_EACH_DEFINED_FUNCTION (node)
++    {
++      if (!has_body_here (node))
++	continue;
++      effects &e = effects_of[node];
++      basic_block bb;
++      FOR_EACH_BB_FN (bb, DECL_STRUCT_FUNCTION (node->decl))
++	for (gimple_stmt_iterator gsi = gsi_start_bb (bb); !gsi_end_p (gsi);
++	     gsi_next (&gsi))
++	  {
++	    gimple *stmt = gsi_stmt (gsi);
++	    if (tree flag = stored_flag (stmt))
++	      {
++		if (flags.count (flag))
++		  e.stores.insert (flag);
++	      }
++	    else if (gcall *call = dyn_cast <gcall *> (stmt))
++	      {
++		if (cgraph_node *callee = called_here (call))
++		  callees[node].insert (callee);
++		else if (!cannot_reenter (call))
++		  e.outside = true;
++	      }
++	  }
++    }
++
++  bool changed = true;
++  while (changed)
++    {
++      changed = false;
++      for (auto &c : callees)
++	{
++	  effects &e = effects_of[c.first];
++	  for (cgraph_node *callee : c.second)
++	    {
++	      effects &ce = effects_of[callee];
++	      if (ce.outside && !e.outside)
++		e.outside = changed = true;
++	      for (tree flag : ce.stores)
++		changed |= e.stores.insert (flag).second;
++	    }
++	}
++      FOR_EACH_DEFINED_FUNCTION (node)
++	{
++	  if (!has_body_here (node))
++	    continue;
++	  bool visible = (node->externally_visible
++			  || node->used_from_other_partition);
++	  /* What is outside a hosted program does not call its main.  */
++	  if (visible && MAIN_NAME_P (DECL_NAME (node->decl)))
++	    visible = false;
++	  if (!visible && !address_goes_outside (node))
++	    continue;
++	  for (tree flag : effects_of[node].stores)
++	    changed |= outside_stores.insert (flag).second;
++	}
++      for (auto &e : effects_of)
++	if (e.second.outside)
++	  for (tree flag : outside_stores)
++	    changed |= e.second.stores.insert (flag).second;
++    }
++}
++
++/* Adds to STORES the flags that CALL, in NODE, may store.  */
++
++bool
++flag_versioning::call_stores (cgraph_node *, gcall *call, flag_set *stores)
++{
++  if (cgraph_node *callee = called_here (call))
++    {
++      auto it = effects_of.find (callee);
++      if (it == effects_of.end ())
++	return false;
++      stores->insert (it->second.stores.begin (), it->second.stores.end ());
++      return true;
++    }
++  if (!cannot_reenter (call))
++    stores->insert (outside_stores.begin (), outside_stores.end ());
++  return true;
++}
++
++flag_set
++flag_versioning::stores_of (cgraph_node *node)
++{
++  flag_set stores;
++  basic_block bb;
++  FOR_EACH_BB_FN (bb, DECL_STRUCT_FUNCTION (node->decl))
++    for (gimple_stmt_iterator gsi = gsi_start_bb (bb); !gsi_end_p (gsi);
++	 gsi_next (&gsi))
++      {
++	gimple *stmt = gsi_stmt (gsi);
++	if (tree flag = stored_flag (stmt))
++	  {
++	    if (flags.count (flag))
++	      stores.insert (flag);
++	  }
++	else if (gcall *call = dyn_cast <gcall *> (stmt))
++	  call_stores (node, call, &stores);
++      }
++  return stores;
++}
++
++/* The number of calls in NODE that are not to built-in functions.  */
++
++static unsigned
++count_calls (cgraph_node *node)
++{
++  unsigned n = 0;
++  basic_block bb;
++  FOR_EACH_BB_FN (bb, DECL_STRUCT_FUNCTION (node->decl))
++    for (gimple_stmt_iterator gsi = gsi_start_bb (bb); !gsi_end_p (gsi);
++	 gsi_next (&gsi))
++      if (gcall *call = dyn_cast <gcall *> (gsi_stmt (gsi)))
++	n += !gimple_call_internal_p (call);
++  return n;
++}
++
++/* Folds what has become constant in the current function, and removes the
++   blocks that are no longer reached.  */
++
++static void
++fold_function ()
++{
++  bool changed = true;
++  while (changed)
++    {
++      changed = false;
++      basic_block bb;
++      auto_vec<std::pair<tree, tree> > constants;
++      FOR_EACH_BB_FN (bb, cfun)
++	{
++	  for (gphi_iterator gsi = gsi_start_phis (bb); !gsi_end_p (gsi);
++	       gsi_next (&gsi))
++	    {
++	      gphi *phi = gsi.phi ();
++	      tree res = gimple_phi_result (phi);
++	      if (virtual_operand_p (res) || has_zero_uses (res))
++		continue;
++	      tree same = NULL_TREE;
++	      bool all = gimple_phi_num_args (phi) > 0;
++	      for (unsigned i = 0; all && i < gimple_phi_num_args (phi); ++i)
++		{
++		  tree arg = gimple_phi_arg_def (phi, i);
++		  if (!is_gimple_min_invariant (arg)
++		      || (same && !operand_equal_p (same, arg)))
++		    all = false;
++		  same = arg;
++		}
++	      if (all && same)
++		constants.safe_push (std::make_pair (res, same));
++	    }
++	  for (gimple_stmt_iterator gsi = gsi_start_bb (bb); !gsi_end_p (gsi);
++	       gsi_next (&gsi))
++	    {
++	      gimple *stmt = gsi_stmt (gsi);
++	      if (!is_gimple_assign (stmt)
++		  || TREE_CODE (gimple_assign_lhs (stmt)) != SSA_NAME
++		  || has_zero_uses (gimple_assign_lhs (stmt)))
++		continue;
++	      if (fold_stmt (&gsi))
++		{
++		  stmt = gsi_stmt (gsi);
++		  update_stmt (stmt);
++		}
++	      if (gimple_assign_single_p (stmt)
++		  && is_gimple_min_invariant (gimple_assign_rhs1 (stmt)))
++		constants.safe_push (std::make_pair
++				     (gimple_assign_lhs (stmt),
++				      gimple_assign_rhs1 (stmt)));
++	    }
++	}
++      for (auto &c : constants)
++	if (!has_zero_uses (c.first))
++	  {
++	    replace_uses_by (c.first, c.second);
++	    changed = true;
++	  }
++      /* Branches on what is now a constant go one way.  */
++      free_dominance_info (CDI_DOMINATORS);
++      free_dominance_info (CDI_POST_DOMINATORS);
++      changed |= cleanup_tree_cfg ();
++    }
++}
++
++/* If NODE does nothing but return a constant, the constant.  */
++
++static tree
++returns_only_constant (cgraph_node *node)
++{
++  tree value = NULL_TREE;
++  basic_block bb;
++  FOR_EACH_BB_FN (bb, DECL_STRUCT_FUNCTION (node->decl))
++    for (gimple_stmt_iterator gsi = gsi_start_bb (bb); !gsi_end_p (gsi);
++	 gsi_next (&gsi))
++      {
++	gimple *stmt = gsi_stmt (gsi);
++	if (is_gimple_debug (stmt) || gimple_clobber_p (stmt)
++	    || gimple_code (stmt) == GIMPLE_PREDICT
++	    || gimple_code (stmt) == GIMPLE_LABEL
++	    || gimple_code (stmt) == GIMPLE_NOP)
++	  continue;
++	/* What is computed and not used.  */
++	if (is_gimple_assign (stmt)
++	    && TREE_CODE (gimple_assign_lhs (stmt)) == SSA_NAME
++	    && has_zero_uses (gimple_assign_lhs (stmt))
++	    && !gimple_has_side_effects (stmt)
++	    && !gimple_vuse (stmt))
++	  continue;
++	greturn *ret = dyn_cast <greturn *> (stmt);
++	tree val = ret ? gimple_return_retval (ret) : NULL_TREE;
++	if (!ret || !val || !is_gimple_min_invariant (val)
++	    || (value && !operand_equal_p (value, val)))
++	  {
++	    if (dump_file)
++	      {
++		fprintf (dump_file, "flag-versioning: %s is not a constant: ",
++			 node->name ());
++		print_gimple_stmt (dump_file, stmt, 0, TDF_SLIM);
++	      }
++	    return NULL_TREE;
++	  }
++	value = val;
++      }
++  return value;
++}
++
++/* Makes the version of NODE in which the flags in ASSUMED have their
++   initial values.  Returns null if it is not right, with the flags that
++   are to blame in BAD.  */
++
++cgraph_node *
++flag_versioning::make_version (cgraph_node *node, const flag_set &assumed,
++			       flag_set *bad)
++{
++  cgraph_node *fast
++    = node->create_version_clone_with_body (vNULL, NULL, NULL, NULL, NULL,
++					    "unset");
++  if (!fast)
++    return NULL;
++  fast->make_decl_local ();
++  fast->externally_visible = false;
++  fast->local = true;
++
++  push_cfun (DECL_STRUCT_FUNCTION (fast->decl));
++  basic_block bb;
++  /* The flags are what they were initialized with.  */
++  FOR_EACH_BB_FN (bb, cfun)
++    for (gimple_stmt_iterator gsi = gsi_start_bb (bb); !gsi_end_p (gsi);
++	 gsi_next (&gsi))
++      {
++	gimple *stmt = gsi_stmt (gsi);
++	tree flag = loaded_flag (stmt);
++	if (flag && assumed.count (flag))
++	  {
++	    gimple_assign_set_rhs_from_tree (&gsi, initial_value (flag));
++	    update_stmt (gsi_stmt (gsi));
++	  }
++      }
++  fold_function ();
++
++  /* Where a function that is called has a version for flags that are
++     unset here, that is the one to call; one that only returns a constant
++     is the constant.  */
++  bool again = false;
++  FOR_EACH_BB_FN (bb, cfun)
++    for (gimple_stmt_iterator gsi = gsi_start_bb (bb); !gsi_end_p (gsi);)
++      {
++	gcall *call = dyn_cast <gcall *> (gsi_stmt (gsi));
++	cgraph_node *callee = call ? called_here (call) : NULL;
++	auto it = callee ? versions.find (callee) : versions.end ();
++	bool usable = it != versions.end ();
++	if (usable)
++	  for (tree flag : it->second.second)
++	    usable &= assumed.count (flag) != 0;
++	if (!usable)
++	  {
++	    gsi_next (&gsi);
++	    continue;
++	  }
++	cgraph_node *version = it->second.first;
++	tree cst = returns_only_constant (version);
++	tree lhs = gimple_call_lhs (call);
++	if (cst && (!lhs || TREE_CODE (lhs) == SSA_NAME))
++	  {
++	    if (lhs)
++	      {
++		/* The call no longer changes memory.  */
++		tree vdef = gimple_vdef (call);
++		unlink_stmt_vdef (call);
++		gimple *set = gimple_build_assign
++		  (lhs, fold_convert (TREE_TYPE (lhs), cst));
++		gsi_replace (&gsi, set, true);
++		if (vdef && TREE_CODE (vdef) == SSA_NAME)
++		  release_ssa_name (vdef);
++		gsi_next (&gsi);
++	      }
++	    else
++	      {
++		unlink_stmt_vdef (call);
++		gsi_remove (&gsi, true);
++		release_defs (call);
++	      }
++	    again = true;
++	    continue;
++	  }
++	gimple_call_set_fndecl (call, version->decl);
++	update_stmt (call);
++	gsi_next (&gsi);
++      }
++  if (again)
++    fold_function ();
++
++  /* Nothing that is left may change a flag.  */
++  FOR_EACH_BB_FN (bb, cfun)
++    for (gimple_stmt_iterator gsi = gsi_start_bb (bb); !gsi_end_p (gsi);
++	 gsi_next (&gsi))
++      {
++	gimple *stmt = gsi_stmt (gsi);
++	flag_set stores;
++	if (tree flag = stored_flag (stmt))
++	  stores.insert (flag);
++	else if (gcall *call = dyn_cast <gcall *> (stmt))
++	  call_stores (fast, call, &stores);
++	for (tree flag : stores)
++	  if (assumed.count (flag))
++	    {
++	      if (dump_file && !bad->count (flag))
++		{
++		  fprintf (dump_file, "flag-versioning: %s: may set %s: ",
++			   node->name (), get_name (flag));
++		  print_gimple_stmt (dump_file, stmt, 0, TDF_SLIM);
++		}
++	      bad->insert (flag);
++	    }
++      }
++  update_ssa (TODO_update_ssa_only_virtuals);
++  cgraph_edge::rebuild_edges ();
++  free_dominance_info (CDI_DOMINATORS);
++  free_dominance_info (CDI_POST_DOMINATORS);
++  pop_cfun ();
++
++  if (!bad->empty ())
++    {
++      fast->remove ();
++      return NULL;
++    }
++  return fast;
++}
++
++/* Is NAME only tested: compared, or branched on, perhaps after a
++   conversion or where paths join?  A counter is loaded too.  */
++
++static bool
++only_tested (tree name, int depth = 0)
++{
++  if (depth > 4)
++    return false;
++  use_operand_p use_p;
++  imm_use_iterator iter;
++  FOR_EACH_IMM_USE_FAST (use_p, iter, name)
++    {
++      gimple *stmt = USE_STMT (use_p);
++      if (is_gimple_debug (stmt) || is_a <gcond *> (stmt)
++	  || is_a <gswitch *> (stmt))
++	continue;
++      if (gphi *phi = dyn_cast <gphi *> (stmt))
++	{
++	  if (only_tested (gimple_phi_result (phi), depth + 1))
++	    continue;
++	  return false;
++	}
++      if (is_gimple_assign (stmt)
++	  && TREE_CODE (gimple_assign_lhs (stmt)) == SSA_NAME)
++	{
++	  enum tree_code code = gimple_assign_rhs_code (stmt);
++	  if (TREE_CODE_CLASS (code) == tcc_comparison)
++	    continue;
++	  if ((CONVERT_EXPR_CODE_P (code) || code == SSA_NAME
++	       || code == BIT_AND_EXPR || code == BIT_IOR_EXPR
++	       || code == BIT_XOR_EXPR || code == BIT_NOT_EXPR)
++	      && only_tested (gimple_assign_lhs (stmt), depth + 1))
++	    continue;
++	}
++      return false;
++    }
++  return true;
++}
++
++/* Makes NODE begin by calling FAST if the flags in ASSUMED are unset.  */
++
++void
++flag_versioning::enter (cgraph_node *node, cgraph_node *fast,
++			const flag_set &assumed)
++{
++  push_cfun (DECL_STRUCT_FUNCTION (node->decl));
++  free_dominance_info (CDI_DOMINATORS);
++  free_dominance_info (CDI_POST_DOMINATORS);
++
++  edge entry = single_succ_edge (ENTRY_BLOCK_PTR_FOR_FN (cfun));
++  basic_block check = split_edge (entry);
++  edge to_body = single_succ_edge (check);
++  basic_block call_bb = create_empty_bb (check);
++  if (current_loops)
++    add_bb_to_loop (call_bb, check->loop_father);
++
++  /* All the flags have their initial values.  */
++  gimple_stmt_iterator gsi = gsi_last_bb (check);
++  tree all = NULL_TREE;
++  for (tree flag : assumed)
++    {
++      tree val = make_ssa_name (TREE_TYPE (flag));
++      gsi_insert_after (&gsi, gimple_build_assign (val, flag), GSI_NEW_STMT);
++      tree eq = make_ssa_name (boolean_type_node);
++      gsi_insert_after (&gsi, gimple_build_assign (eq, EQ_EXPR, val,
++						   initial_value (flag)),
++			GSI_NEW_STMT);
++      if (all)
++	{
++	  tree both = make_ssa_name (boolean_type_node);
++	  gsi_insert_after (&gsi, gimple_build_assign (both, BIT_AND_EXPR,
++						       all, eq),
++			    GSI_NEW_STMT);
++	  all = both;
++	}
++      else
++	all = eq;
++    }
++  gsi_insert_after (&gsi, gimple_build_cond (NE_EXPR, all, boolean_false_node,
++					     NULL_TREE, NULL_TREE),
++		    GSI_NEW_STMT);
++  to_body->flags = (to_body->flags & ~EDGE_FALLTHRU) | EDGE_FALSE_VALUE;
++  to_body->probability = profile_probability::unlikely ();
++  edge to_call = make_edge (check, call_bb, EDGE_TRUE_VALUE);
++  to_call->probability = profile_probability::likely ();
++  call_bb->count = check->count;
++
++  /* Call the version with what this function was called with.  */
++  auto_vec<tree> args;
++  for (tree parm = DECL_ARGUMENTS (node->decl); parm; parm = DECL_CHAIN (parm))
++    args.safe_push (is_gimple_reg (parm)
++		    ? get_or_create_ssa_default_def (cfun, parm) : parm);
++  gcall *call = gimple_build_call_vec (fast->decl, args);
++  tree restype = TREE_TYPE (TREE_TYPE (node->decl));
++  tree res = NULL_TREE;
++  if (!VOID_TYPE_P (restype))
++    {
++      res = make_ssa_name (restype);
++      gimple_call_set_lhs (call, res);
++    }
++  gsi = gsi_last_bb (call_bb);
++  gsi_insert_after (&gsi, call, GSI_NEW_STMT);
++  gsi_insert_after (&gsi, gimple_build_return (res), GSI_NEW_STMT);
++  make_edge (call_bb, EXIT_BLOCK_PTR_FOR_FN (cfun), 0)->probability
++    = profile_probability::always ();
++
++  update_ssa (TODO_update_ssa_only_virtuals);
++  cgraph_edge::rebuild_edges ();
++  free_dominance_info (CDI_DOMINATORS);
++  free_dominance_info (CDI_POST_DOMINATORS);
++  pop_cfun ();
++}
++
++bool
++flag_versioning::version (cgraph_node *node)
++{
++  function *fn = DECL_STRUCT_FUNCTION (node->decl);
++  tree restype = TREE_TYPE (TREE_TYPE (node->decl));
++  if (!tree_versionable_function_p (node->decl)
++      || !opt_for_fn (node->decl, optimize)
++      || (!VOID_TYPE_P (restype) && !is_gimple_reg_type (restype))
++      || DECL_STATIC_CHAIN (node->decl))
++    return false;
++
++  /* The flags that it tests.  */
++  flag_set assumed, loaded;
++  basic_block bb;
++  FOR_EACH_BB_FN (bb, fn)
++    for (gimple_stmt_iterator gsi = gsi_start_bb (bb); !gsi_end_p (gsi);
++	 gsi_next (&gsi))
++      {
++	gimple *stmt = gsi_stmt (gsi);
++	if (tree flag = loaded_flag (stmt))
++	  if (flags.count (flag))
++	    {
++	      loaded.insert (flag);
++	      if (only_tested (gimple_assign_lhs (stmt)))
++		assumed.insert (flag);
++	    }
++	/* And the flags that the versions of what it calls are for.  */
++	if (gcall *call = dyn_cast <gcall *> (stmt))
++	  if (cgraph_node *callee = called_here (call))
++	    {
++	      auto it = versions.find (callee);
++	      if (it != versions.end ())
++		for (tree flag : it->second.second)
++		  if (!loaded.count (flag) || assumed.count (flag))
++		    assumed.insert (flag);
++	    }
++      }
++  if (assumed.empty ())
++    return false;
++
++  bool to_enter = (loops_for_fn (fn) && number_of_loops (fn) > 2
++		   && !stdarg_p (TREE_TYPE (node->decl)));
++
++  cgraph_node *fast = NULL;
++  while (!assumed.empty ())
++    {
++      flag_set bad;
++      fast = make_version (node, assumed, &bad);
++      if (fast || bad.empty ())
++	break;
++      for (tree flag : bad)
++	assumed.erase (flag);
++    }
++  if (!fast)
++    return false;
++
++  unsigned calls = count_calls (fast);
++  if (calls >= count_calls (node))
++    {
++      fast->remove ();
++      return false;
++    }
++
++  /* Only for the flags that matter.  */
++  if (assumed.size () > 1)
++    {
++      flag_set all = assumed;
++      for (tree flag : all)
++	{
++	  flag_set fewer = assumed, bad;
++	  fewer.erase (flag);
++	  if (fewer.empty ())
++	    break;
++	  cgraph_node *other = make_version (node, fewer, &bad);
++	  if (!other)
++	    continue;
++	  if (count_calls (other) == calls
++	      && stores_of (other).size () <= stores_of (fast).size ())
++	    {
++	      fast->remove ();
++	      fast = other;
++	      assumed = fewer;
++	    }
++	  else
++	    other->remove ();
++	}
++    }
++
++  if (dump_file)
++    {
++      fprintf (dump_file, "flag-versioning: %s: a version for", node->name ());
++      for (tree flag : assumed)
++	fprintf (dump_file, " %s", get_name (flag));
++      fprintf (dump_file, " unset: %u calls, %u left%s\n", count_calls (node),
++	       calls, to_enter ? "" : " (for other versions to call)");
++    }
++
++  effects_of[fast].stores = stores_of (fast);
++  versions[node] = std::make_pair (fast, assumed);
++  if (to_enter)
++    {
++      enter (node, fast, assumed);
++      made++;
++    }
++  return true;
++}
++
++unsigned
++flag_versioning::run ()
++{
++  cgraph_node *node;
++  FOR_EACH_DEFINED_FUNCTION (node)
++    if (has_body_here (node))
++      node->get_body ();
++
++  find_flags ();
++  if (flags.empty ())
++    return 0;
++  find_effects ();
++
++  /* What a function calls first, so that its version can call theirs.  */
++  auto_vec<cgraph_node *> order;
++  std::set<cgraph_node *> visited;
++  std::function<void (cgraph_node *)> visit = [&] (cgraph_node *n)
++    {
++      if (!has_body_here (n) || !visited.insert (n).second)
++	return;
++      for (cgraph_edge *e = n->callees; e; e = e->next_callee)
++	visit (e->callee->ultimate_alias_target ());
++      order.safe_push (n);
++    };
++  FOR_EACH_DEFINED_FUNCTION (node)
++    visit (node);
++  for (cgraph_node *n : order)
++    version (n);
++
++  /* The versions that nothing came to call.  */
++  for (auto &v : versions)
++    if (!v.second.first->callers)
++      v.second.first->remove ();
++  if (dump_file)
++    fprintf (dump_file, "flag-versioning: %u functions enter a version\n",
++	     made);
++  return 0;
++}
++
++const pass_data pass_data_ipa_flag_versioning =
++{
++  SIMPLE_IPA_PASS, /* type */
++  "flag-versioning", /* name */
++  OPTGROUP_NONE, /* optinfo_flags */
++  TV_IPA_FLAG_VERSIONING, /* tv_id */
++  0, /* properties_required */
++  0, /* properties_provided */
++  0, /* properties_destroyed */
++  0, /* todo_flags_start */
++  0, /* todo_flags_finish */
++};
++
++class pass_ipa_flag_versioning : public simple_ipa_opt_pass
++{
++public:
++  pass_ipa_flag_versioning (gcc::context *ctxt)
++    : simple_ipa_opt_pass (pass_data_ipa_flag_versioning, ctxt)
++  {}
++
++  bool gate (function *) final override
++  {
++    return optimize && flag_lto_loop_fusion && !seen_error ();
++  }
++
++  unsigned int execute (function *) final override
++  {
++    flag_versioning fv;
++    return fv.run ();
++  }
++}; // class pass_ipa_flag_versioning
++
++} // anon namespace
++
++simple_ipa_opt_pass *
++make_pass_ipa_flag_versioning (gcc::context *ctxt)
++{
++  return new pass_ipa_flag_versioning (ctxt);
++}
+diff --git a/gcc/ipa-fnsummary.cc b/gcc/ipa-fnsummary.cc
+index eb8e3eb96..e57c77b0d 100644
+--- a/gcc/ipa-fnsummary.cc
++++ b/gcc/ipa-fnsummary.cc
+@@ -2955,6 +2955,7 @@ analyze_function_body (struct cgraph_node *node, bool early)
+     compute_bb_predicates (&fbi, node, info, params_summary);
+   find_necessary_statements (node);
+   const profile_count entry_count = ENTRY_BLOCK_PTR_FOR_FN (cfun)->count;
++  info->has_loop = mark_dfs_back_edges ();
+   order = XNEWVEC (int, n_basic_blocks_for_fn (cfun));
+   nblocks = pre_and_rev_post_order_compute (NULL, order, false);
+   for (n = 0; n < nblocks; n++)
+@@ -4851,11 +4852,13 @@ inline_read_section (struct lto_file_decl_data *file_data, const char *data,
+ 	{
+ 	  info->inlinable = bp_unpack_value (&bp, 1);
+ 	  info->fp_expressions = bp_unpack_value (&bp, 1);
++	  info->has_loop = bp_unpack_value (&bp, 1);
+ 	  if (!lto_stream_offload_p)
+ 	    info->target_info = streamer_read_uhwi (&ib);
+ 	}
+       else
+ 	{
++	  bp_unpack_value (&bp, 1);
+ 	  bp_unpack_value (&bp, 1);
+ 	  bp_unpack_value (&bp, 1);
+ 	  if (!lto_stream_offload_p)
+@@ -5097,6 +5100,7 @@ ipa_fn_summary_write (void)
+ 	  bp = bitpack_create (ob->main_stream);
+ 	  bp_pack_value (&bp, info->inlinable, 1);
+ 	  bp_pack_value (&bp, info->fp_expressions, 1);
++	  bp_pack_value (&bp, info->has_loop, 1);
+ 	  streamer_write_bitpack (&bp);
+ 	  if (!lto_stream_offload_p)
+ 	    streamer_write_uhwi (ob, info->target_info);
+diff --git a/gcc/ipa-fnsummary.h b/gcc/ipa-fnsummary.h
+index de7b7f61c..165c9f927 100644
+--- a/gcc/ipa-fnsummary.h
++++ b/gcc/ipa-fnsummary.h
+@@ -126,7 +126,8 @@ public:
+   ipa_fn_summary ()
+     : min_size (0),
+       inlinable (false), single_caller (false),
+-      fp_expressions (false), safe_to_inline_to_always_inline (0),
++      fp_expressions (false), has_loop (false),
++      safe_to_inline_to_always_inline (0),
+       target_info (0), estimated_stack_size (false),
+       time (0), conds (NULL),
+       size_time_table (), call_size_time_table (vNULL),
+@@ -140,7 +141,7 @@ public:
+   ipa_fn_summary (const ipa_fn_summary &s)
+     : min_size (s.min_size),
+     inlinable (s.inlinable), single_caller (s.single_caller),
+-    fp_expressions (s.fp_expressions),
++    fp_expressions (s.fp_expressions), has_loop (s.has_loop),
+     target_info (s.target_info),
+     estimated_stack_size (s.estimated_stack_size),
+     time (s.time), conds (s.conds), size_time_table (),
+@@ -165,6 +166,8 @@ public:
+   unsigned int single_caller : 1;
+   /* True if function contains any floating point expressions.  */
+   unsigned int fp_expressions : 1;
++  /* True if the function itself contains a loop.  */
++  unsigned int has_loop : 1;
+   /* Cache for analysis of can_early_inline_edge_p.  */
+   unsigned int safe_to_inline_to_always_inline : 2;
+   /* Like fp_expressions field above, but it's to hold some target specific
+diff --git a/gcc/ipa-inline.cc b/gcc/ipa-inline.cc
+index 001062c5c..0c9add7bb 100644
+--- a/gcc/ipa-inline.cc
++++ b/gcc/ipa-inline.cc
+@@ -221,6 +221,24 @@ calls_back_p (cgraph_node *from, cgraph_node *to)
+   return found;
+ }
+ 
++/* With -flto-loop-fusion, is WHAT a routine that is to be inlined wherever
++   it is called, however large the caller or the unit gets by it?  One that
++   has a loop of its own and is within --param max-inline-insns-auto: each
++   call adds no more than that, and a function that only calls such
++   routines is not one itself.  */
++
++static bool
++fusion_routine_p (cgraph_node *what)
++{
++  if (!flag_lto_loop_fusion)
++    return false;
++  ipa_size_summary *size = ipa_size_summaries->get (what);
++  ipa_fn_summary *info = ipa_fn_summaries->get (what);
++  return (size && info && info->has_loop
++	  && size->size <= opt_for_fn (what->decl,
++				       param_max_inline_insns_auto));
++}
++
+ /* Return false when inlining edge E would lead to violating
+    limits on function unit growth or stack usage growth.
+ 
+@@ -244,6 +262,9 @@ caller_growth_limits (struct cgraph_edge *e)
+   HOST_WIDE_INT stack_size_limit = 0, inlined_stack;
+   ipa_size_summary *outer_info = ipa_size_summaries->get (to);
+ 
++  if (fusion_routine_p (what))
++    return true;
++
+   /* Look for function e->caller is inlined to.  While doing
+      so work out the largest function body on the way.  As
+      described above, we want to base our function growth
+@@ -2411,7 +2432,8 @@ inline_small_functions (void)
+       where = edge->caller;
+ 
+       if (overall_size + growth > compute_max_insns (where, min_size)
+-	  && !DECL_DISREGARD_INLINE_LIMITS (callee->decl))
++	  && !DECL_DISREGARD_INLINE_LIMITS (callee->decl)
++	  && !fusion_routine_p (callee))
+ 	{
+ 	  edge->inline_failed = CIF_INLINE_UNIT_GROWTH_LIMIT;
+ 	  report_inline_failed_reason (edge);
+diff --git a/gcc/opts.cc b/gcc/opts.cc
+index 87c45aa1f..66584c98f 100644
+--- a/gcc/opts.cc
++++ b/gcc/opts.cc
+@@ -1112,11 +1112,7 @@ finish_options (struct gcc_options *opts, struct gcc_options *opts_set,
+      are called: a loop between a few tests is somewhat over the usual
+      limit.  */
+   if (opts->x_flag_lto_loop_fusion)
+-    {
+-      SET_OPTION_IF_UNSET (opts, opts_set, param_max_inline_insns_auto, 60);
+-      /* They are called in many places.  */
+-      SET_OPTION_IF_UNSET (opts, opts_set, param_inline_unit_growth, 300);
+-    }
++    SET_OPTION_IF_UNSET (opts, opts_set, param_max_inline_insns_auto, 60);
+ 
+   if (opts->x_dump_base_name
+       && ! opts->x_dump_base_name_prefixed)
+diff --git a/gcc/passes.def b/gcc/passes.def
+index d5aa51aa5..024b1b936 100644
+--- a/gcc/passes.def
++++ b/gcc/passes.def
+@@ -190,6 +190,7 @@ along with GCC; see the file COPYING3.  If not see
+      passes are executed after partitioning and thus see just parts of the
+      compiled unit.  */
+   INSERT_PASSES_AFTER (all_late_ipa_passes)
++  NEXT_PASS (pass_ipa_flag_versioning);
+   NEXT_PASS (pass_ipa_remap_arrays);
+   NEXT_PASS (pass_ipa_pta);
+   NEXT_PASS (pass_omp_simd_clone);
+diff --git a/gcc/testsuite/gcc.dg/ipa/flag-versioning-1.c b/gcc/testsuite/gcc.dg/ipa/flag-versioning-1.c
+new file mode 100644
+index 000000000..dd6a4939b
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/ipa/flag-versioning-1.c
+@@ -0,0 +1,65 @@
++/* A function with two loops, a test of a flag before each and a call that
++   is only made when the flag is set, gets a version for the flag being
++   unset, entered when it is.  A function that sets the flag between its
++   loops gets none.  */
++/* { dg-do run } */
++/* { dg-options "-O2 -fno-inline -flto-loop-fusion -fdump-ipa-flag-versioning" } */
++
++extern void abort (void);
++
++static int tracing;
++static int traced;
++
++static void
++trace (int what)
++{
++  traced += what;
++}
++
++static void
++twice (int *p, int n)
++{
++  if (tracing)
++    trace (1);
++  for (int i = 0; i < n; i++)
++    p[i] = i;
++  if (tracing)
++    trace (2);
++  for (int i = 0; i < n; i++)
++    p[i] += 1;
++}
++
++static void
++sets (int *p, int n)
++{
++  if (tracing)
++    trace (4);
++  for (int i = 0; i < n; i++)
++    p[i] += 10;
++  tracing = 1;
++  for (int i = 0; i < n; i++)
++    p[i] += 100;
++}
++
++int
++main (void)
++{
++  int a[16];
++  /* The flag is unset: the version runs, and nothing is traced.  */
++  twice (a, 16);
++  if (a[0] != 1 || a[15] != 16 || traced != 0)
++    abort ();
++  /* It is set in here.  */
++  sets (a, 16);
++  if (a[0] != 111 || traced != 0)
++    abort ();
++  /* And now that it is set, the function as it was written runs.  */
++  twice (a, 16);
++  if (a[0] != 1 || traced != 3)
++    abort ();
++  return 0;
++}
++
++/* { dg-final { scan-ipa-dump "twice\[^:\]*: a version for tracing unset: 2 calls, 0 left" "flag-versioning" } } */
++/* { dg-final { scan-ipa-dump "sets\[^:\]*: may set tracing" "flag-versioning" } } */
++/* { dg-final { scan-ipa-dump-not "sets\[^:\]*: a version" "flag-versioning" } } */
+diff --git a/gcc/timevar.def b/gcc/timevar.def
+index 06a6a2b79..4269000e3 100644
+--- a/gcc/timevar.def
++++ b/gcc/timevar.def
+@@ -107,6 +107,7 @@ DEFTIMEVAR (TV_IPA_PURE_CONST        , "ipa pure const")
+ DEFTIMEVAR (TV_IPA_ICF		     , "ipa icf")
+ DEFTIMEVAR (TV_IPA_PTA               , "ipa points-to")
+ DEFTIMEVAR (TV_IPA_REMAP_ARRAYS      , "ipa remap arrays")
++DEFTIMEVAR (TV_IPA_FLAG_VERSIONING   , "ipa flag versioning")
+ DEFTIMEVAR (TV_IPA_SRA               , "ipa SRA")
+ DEFTIMEVAR (TV_IPA_LC               , "ipa locality clone")
+ DEFTIMEVAR (TV_IPA_FREE_LANG_DATA    , "ipa free lang data")
+diff --git a/gcc/tree-pass.h b/gcc/tree-pass.h
+index 634586b49..4bc93dbc1 100644
+--- a/gcc/tree-pass.h
++++ b/gcc/tree-pass.h
+@@ -546,6 +546,7 @@ extern ipa_opt_pass_d *make_pass_ipa_reference (gcc::context *ctxt);
+ extern ipa_opt_pass_d *make_pass_ipa_pure_const (gcc::context *ctxt);
+ extern simple_ipa_opt_pass *make_pass_ipa_pta (gcc::context *ctxt);
+ extern simple_ipa_opt_pass *make_pass_ipa_remap_arrays (gcc::context *ctxt);
++extern simple_ipa_opt_pass *make_pass_ipa_flag_versioning (gcc::context *ctxt);
+ extern simple_ipa_opt_pass *make_pass_ipa_tm (gcc::context *ctxt);
+ extern simple_ipa_opt_pass *make_pass_target_clone (gcc::context *ctxt);
+ extern simple_ipa_opt_pass *make_pass_dispatcher_calls (gcc::context *ctxt);
+-- 
+2.52.0
+

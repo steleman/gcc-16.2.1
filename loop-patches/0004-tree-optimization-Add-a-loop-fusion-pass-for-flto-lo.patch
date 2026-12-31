@@ -1,0 +1,849 @@
+From bfda9d45d7d06e09b3a787903ecaa5986175e3ca Mon Sep 17 00:00:00 2001
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Date: Wed, 30 Dec 2026 05:31:01 -0500
+Subject: [PATCH] tree-optimization: Add a loop fusion pass for
+ -flto-loop-fusion
+
+Third and last part of fusing the loops of routines that are called in a
+row.  A new GIMPLE pass, lfuse, before PRE.  Two innermost loops, the
+second entered from the exit of the first with nothing between them that
+cannot be done before the first, are made one loop if they run the same
+number of times: what stood between them goes in front, the second loop's
+phis go to the first header, the first loop goes on into the second
+without a test and the second goes back to the first.  It is repeated
+until no pair is left.
+
+It is done only if nothing that the first loop computes is used after it;
+if what stands between the loops does not use what the first computes and
+touches no memory that the first touches; and if for every store in one
+loop and load or store in the other the two are at the same address in
+each iteration (same base, start and constant step, no smaller than what
+is accessed) or cannot be to the same memory.
+
+On libquantum 0.2.4 (shor 291 371) with -O3 -flto -flto-partition=one
+-flto-loop-fusion, 84 loops are fused and the output is unchanged.  With
+-march=corei7-avx the run takes 2.29 s where it took 3.83 s; with
+-march=native, 2.04 s where it took 4.09 s.  Measured on a loaded
+machine.  The fused loops are not vectorized.
+
+gcc/ChangeLog:
+
+	* tree-loop-fuse.cc: New file.
+	* Makefile.in (OBJS): Add tree-loop-fuse.o.
+	* passes.def: Add pass_loop_fuse before pass_pre.
+	* tree-pass.h (make_pass_loop_fuse): Declare.
+	* timevar.def (TV_TREE_LOOP_FUSE): New.
+	* doc/invoke.texi (-flto-loop-fusion): Document.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.dg/tree-ssa/loop-fuse-1.c: New test.
+
+Assisted-by: Claude Code (Fable 5.2)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ gcc/Makefile.in                             |   1 +
+ gcc/doc/invoke.texi                         |  28 +-
+ gcc/passes.def                              |   1 +
+ gcc/testsuite/gcc.dg/tree-ssa/loop-fuse-1.c | 106 ++++
+ gcc/timevar.def                             |   1 +
+ gcc/tree-loop-fuse.cc                       | 578 ++++++++++++++++++++
+ gcc/tree-pass.h                             |   1 +
+ 7 files changed, 715 insertions(+), 1 deletion(-)
+ create mode 100644 gcc/testsuite/gcc.dg/tree-ssa/loop-fuse-1.c
+ create mode 100644 gcc/tree-loop-fuse.cc
+
+diff --git a/gcc/Makefile.in b/gcc/Makefile.in
+index a460e4bb8..6fd22f5f6 100644
+--- a/gcc/Makefile.in
++++ b/gcc/Makefile.in
+@@ -1807,6 +1807,7 @@ OBJS = \
+ 	gimple-range-path.o \
+ 	tree-ssa-phiopt.o \
+ 	tree-ssa-phiprop.o \
++	tree-loop-fuse.o \
+ 	tree-ssa-pre.o \
+ 	tree-ssa-propagate.o \
+ 	tree-ssa-reassoc.o \
+diff --git a/gcc/doc/invoke.texi b/gcc/doc/invoke.texi
+index 8bd9a7fb0..44a442bae 100644
+--- a/gcc/doc/invoke.texi
++++ b/gcc/doc/invoke.texi
+@@ -624,7 +624,7 @@ Objective-C and Objective-C++ Dialects}.
+ -finline-stringops@r{[}=@var{fn}@r{]}
+ -fipa-modref  -fipa-cp  -fipa-cp-clone
+ -fipa-bit-cp  -fipa-vrp  -fipa-pta  -fipa-profile  -fipa-pure-const
+--fremap-arrays
++-flto-loop-fusion  -fremap-arrays
+ -fipa-reference  -fipa-reference-addressable  -fipa-reorder-for-locality
+ -fipa-sra  -fipa-stack-alignment
+ -fipa-icf  -fipa-icf-functions  -fipa-icf-variables
+@@ -14676,6 +14676,32 @@ option is not enabled by default otherwise.
+ Reduce stack alignment on call sites if possible.
+ Enabled by default.
+ 
++@opindex flto-loop-fusion
++@opindex fno-lto-loop-fusion
++@item -flto-loop-fusion
++When a function calls several routines in a row and each of them is a loop
++over the same data, run the loops as one: the data is walked once where it
++was walked once for each routine.  The option is meant to be used with
++@option{-flto} and has to be given both when compiling and when linking;
++the loops are fused only within one partition of the program, so a program
++of some size also needs @option{-flto-partition=one}.
++
++With the option, a routine that has a loop of its own and is within
++@option{--param max-inline-insns-auto}, which defaults to 60 with it, is
++inlined wherever it is called, and a function of that size that is called
++from several places is not made larger by inlining into it.  A function
++that tests global flags (static variables of an integer type that are only
++loaded and stored whole) gets a second version for the case in which the
++flags have the values they were initialized with, entered when they do, in
++which the tests and what they guard are gone; the version is made only if
++nothing left in it can change a flag.  Loops that then follow one another,
++run the same number of times and do not depend on one another across
++iterations are fused.
++
++The generated code is larger.  @option{-fdump-ipa-flag-versioning} and
++@option{-fdump-tree-lfuse-details} say what was done and why not.  This
++option is not enabled at any optimization level.
++
+ @opindex fremap-arrays
+ @opindex fno-remap-arrays
+ @item -fremap-arrays
+diff --git a/gcc/passes.def b/gcc/passes.def
+index 024b1b936..564d6aeb4 100644
+--- a/gcc/passes.def
++++ b/gcc/passes.def
+@@ -278,6 +278,7 @@ along with GCC; see the file COPYING3.  If not see
+       NEXT_PASS (pass_laddress);
+       NEXT_PASS (pass_lim);
+       NEXT_PASS (pass_walloca, false);
++      NEXT_PASS (pass_loop_fuse);
+       NEXT_PASS (pass_pre);
+       NEXT_PASS (pass_sink_code, false /* unsplit edges */);
+       NEXT_PASS (pass_sancov);
+diff --git a/gcc/testsuite/gcc.dg/tree-ssa/loop-fuse-1.c b/gcc/testsuite/gcc.dg/tree-ssa/loop-fuse-1.c
+new file mode 100644
+index 000000000..df64e409e
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/tree-ssa/loop-fuse-1.c
+@@ -0,0 +1,106 @@
++/* Loops that follow one another and walk the same data in step are made
++   one loop; loops that may not be are left.  */
++/* { dg-do run } */
++/* { dg-options "-O2 -fno-tree-vectorize -fno-tree-loop-distribute-patterns -flto-loop-fusion -fdump-tree-lfuse-details" } */
++
++extern void abort (void);
++
++struct node { float a; unsigned long state; };
++
++/* Three loops over the states: two fusions.  */
++static void __attribute__ ((noinline))
++gates (struct node *p, int n, unsigned long m1, unsigned long m2)
++{
++  for (int i = 0; i < n; i++)
++    if (p[i].state & m1)
++      p[i].state ^= m2;
++  for (int i = 0; i < n; i++)
++    p[i].state ^= 1;
++  for (int i = 0; i < n; i++)
++    if ((p[i].state & m2) == m2)
++      p[i].state ^= m1;
++}
++
++/* The second loop reads what a later iteration of the first writes: as
++   one loop it would read the old value.  */
++static void __attribute__ ((noinline))
++shifted (unsigned long *a, unsigned long *b, int n)
++{
++  for (int i = 0; i < n; i++)
++    a[i] = a[i] + 1;
++  for (int i = 0; i < n; i++)
++    b[i] = a[i + 1];
++}
++
++/* The first loop computes a value that is used after it.  */
++static unsigned long __attribute__ ((noinline))
++summed (unsigned long *a, int n)
++{
++  unsigned long sum = 0;
++  for (int i = 0; i < n; i++)
++    sum += a[i];
++  for (int i = 0; i < n; i++)
++    a[i] = sum;
++  return sum;
++}
++
++/* The loops do not run the same number of times.  */
++static void __attribute__ ((noinline))
++unequal (unsigned long *a, int n)
++{
++  for (int i = 0; i < n; i++)
++    a[i] += 1;
++  for (int i = 0; i < n - 1; i++)
++    a[i] += 2;
++}
++
++int
++main (void)
++{
++  struct node p[8];
++  unsigned long a[9], b[8];
++  for (int i = 0; i < 8; i++)
++    {
++      p[i].a = 0;
++      p[i].state = i;
++    }
++  gates (p, 8, 2, 4);
++  /* By hand: s ^= (s & 2) ? 4 : 0; s ^= 1; s ^= ((s & 4) == 4) ? 2 : 0.  */
++  for (int i = 0; i < 8; i++)
++    {
++      unsigned long s = i;
++      if (s & 2)
++	s ^= 4;
++      s ^= 1;
++      if ((s & 4) == 4)
++	s ^= 2;
++      if (p[i].state != s)
++	abort ();
++    }
++
++  for (int i = 0; i < 9; i++)
++    a[i] = 10 * i;
++  shifted (a, b, 8);
++  for (int i = 0; i < 7; i++)
++    if (b[i] != 10 * (i + 1) + 1)
++      abort ();
++  if (b[7] != 80)
++    abort ();
++
++  for (int i = 0; i < 8; i++)
++    a[i] = i;
++  if (summed (a, 8) != 28 || a[0] != 28 || a[7] != 28)
++    abort ();
++
++  for (int i = 0; i < 8; i++)
++    a[i] = 0;
++  unequal (a, 8);
++  if (a[0] != 3 || a[6] != 3 || a[7] != 1)
++    abort ();
++  return 0;
++}
++
++/* { dg-final { scan-tree-dump-times "loops \[0-9\]+ and \[0-9\]+ fused" 2 "lfuse" } } */
++/* { dg-final { scan-tree-dump "may depend on a later iteration" "lfuse" } } */
++/* { dg-final { scan-tree-dump "a value that it computes is used after it" "lfuse" } } */
++/* { dg-final { scan-tree-dump "not the same number of iterations" "lfuse" } } */
+diff --git a/gcc/timevar.def b/gcc/timevar.def
+index 4269000e3..f1f2cae9b 100644
+--- a/gcc/timevar.def
++++ b/gcc/timevar.def
+@@ -182,6 +182,7 @@ DEFTIMEVAR (TV_TREE_CCP		     , "tree CCP")
+ DEFTIMEVAR (TV_TREE_SPLIT_EDGES      , "tree split crit edges")
+ DEFTIMEVAR (TV_TREE_REASSOC          , "tree reassociation")
+ DEFTIMEVAR (TV_TREE_PRE		     , "tree PRE")
++DEFTIMEVAR (TV_TREE_LOOP_FUSE	     , "tree loop fusion")
+ DEFTIMEVAR (TV_TREE_FRE		     , "tree FRE")
+ DEFTIMEVAR (TV_TREE_RPO_VN	     , "tree RPO VN")
+ DEFTIMEVAR (TV_TREE_SINK             , "tree code sinking")
+diff --git a/gcc/tree-loop-fuse.cc b/gcc/tree-loop-fuse.cc
+new file mode 100644
+index 000000000..76ce4536e
+--- /dev/null
++++ b/gcc/tree-loop-fuse.cc
+@@ -0,0 +1,578 @@
++/* Fuse loops that follow one another.
++   Copyright (C) 2026 Free Software Foundation, Inc.
++
++This file is part of GCC.
++
++GCC is free software; you can redistribute it and/or modify it under
++the terms of the GNU General Public License as published by the Free
++Software Foundation; either version 3, or (at your option) any later
++version.
++
++GCC is distributed in the hope that it will be useful, but WITHOUT ANY
++WARRANTY; without even the implied warranty of MERCHANTABILITY or
++FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
++for more details.
++
++You should have received a copy of the GNU General Public License
++along with GCC; see the file COPYING3.  If not see
++<http://www.gnu.org/licenses/>.  */
++
++/* Two innermost loops, the second entered from the exit of the first with
++   nothing between them that cannot be done before the first, are made one
++   loop if they run the same number of times: each iteration does an
++   iteration of the first and then one of the second.  Data that both
++   walk is then walked once.
++
++   The form that is handled:
++
++     P1:  ...                       preheader of the first loop
++     H1:  phis                      its header
++          ...
++     E1:  if (more) -> H1 (perhaps through an empty latch), else -> B
++     B:   ...                       computations, no join
++     H2:  phis                      header of the second loop
++          ...
++     E2:  if (more) -> H2, else -> out
++
++   What is in B goes to P1.  The second loop's phis go to H1.  E1 goes on
++   into H2 without a test, and E2 goes back to H1.
++
++   It is right if
++
++   - nothing that the first loop computes is used after it, by the second
++     loop or later;
++   - what is in B can be done before the first loop: it does not use what
++     the loop computes, and no memory that it reads or writes is touched
++     by the loop;
++   - for every pair of a store in one loop and a load or store in the
++     other, either they are to the same address in each iteration (the
++     same base, start and step, the step no smaller than what is
++     accessed), or they cannot be to the same memory at all.  Then no
++     iteration of the second loop depended on a later one of the first.
++
++   This pass is part of -flto-loop-fusion.  It makes no judgement of
++   profit.  */
++
++#include "config.h"
++#include "system.h"
++#include "coretypes.h"
++#include "backend.h"
++#include "tree.h"
++#include "gimple.h"
++#include "tree-pass.h"
++#include "ssa.h"
++#include "cfgloop.h"
++#include "cfghooks.h"
++#include "cfganal.h"
++#include "fold-const.h"
++#include "gimple-iterator.h"
++#include "gimple-pretty-print.h"
++#include "tree-cfg.h"
++#include "tree-cfgcleanup.h"
++#include "tree-into-ssa.h"
++#include "tree-ssa.h"
++#include "tree-ssa-loop.h"
++#include "tree-ssa-loop-niter.h"
++#include "tree-scalar-evolution.h"
++#include "tree-data-ref.h"
++#include "tree-ssa-alias.h"
++#include "tree-dfa.h"
++#include "tree-eh.h"
++
++namespace {
++
++/* A loop in the form that is handled.  */
++
++struct fuse_loop
++{
++  class loop *loop;
++  basic_block header;
++  basic_block exiting;		/* Where the test at the end is.  */
++  edge exit;			/* Out of the loop.  */
++  edge stay;			/* From EXITING back towards the header.  */
++  edge latch;			/* Into the header from inside.  */
++  edge entry;			/* Into the header from outside.  */
++};
++
++static bool
++no (class loop *loop, const char *why)
++{
++  if (dump_file && (dump_flags & TDF_DETAILS))
++    fprintf (dump_file, "loop-fuse: loop %d: %s\n", loop->num, why);
++  return false;
++}
++
++/* Fills in FL for LOOP if it has the form.  */
++
++static bool
++analyze (class loop *loop, fuse_loop *fl)
++{
++  if (loop->inner)
++    return no (loop, "not innermost");
++  fl->loop = loop;
++  fl->header = loop->header;
++  fl->exit = single_exit (loop);
++  if (!fl->exit || !loop->latch || EDGE_COUNT (loop->header->preds) != 2)
++    return no (loop, "more than one exit or entry");
++  fl->exiting = fl->exit->src;
++  gcond *cond = safe_dyn_cast <gcond *> (*gsi_last_bb (fl->exiting));
++  if (!cond || EDGE_COUNT (fl->exiting->succs) != 2)
++    return no (loop, "the exit is not a test");
++  fl->stay = (EDGE_SUCC (fl->exiting, 0) == fl->exit
++	      ? EDGE_SUCC (fl->exiting, 1) : EDGE_SUCC (fl->exiting, 0));
++  fl->latch = loop_latch_edge (loop);
++  fl->entry = loop_preheader_edge (loop);
++  /* The test is at the end: from it straight back to the header, or
++     through an empty block.  */
++  if (fl->stay != fl->latch
++      && !(fl->stay->dest == loop->latch && single_pred_p (loop->latch)
++	   && single_succ_p (loop->latch) && empty_block_p (loop->latch)
++	   && !gimple_seq_empty_p (phi_nodes (loop->latch)) == false))
++    return no (loop, "the test is not at the end");
++  if ((fl->exit->flags | fl->stay->flags | fl->latch->flags
++       | fl->entry->flags) & (EDGE_COMPLEX | EDGE_IRREDUCIBLE_LOOP))
++    return no (loop, "unusual edges");
++  return true;
++}
++
++/* The blocks from the exit of the first loop up to the header of the
++   next, which is returned: a straight line with no join.  */
++
++static class loop *
++next_loop (const fuse_loop &first, vec<basic_block> *between)
++{
++  basic_block bb = first.exit->dest;
++  for (int n = 0; n < 8; ++n)
++    {
++      if (bb->loop_father != loop_outer (first.loop)
++	  && bb->loop_father->header == bb)
++	return (loop_outer (bb->loop_father) == loop_outer (first.loop)
++		? bb->loop_father : NULL);
++      /* A phi with one argument for memory may be there, left by a pass
++	 that wanted every value that leaves a loop to have one; a phi for
++	 a value of the loop makes the value live after it.  */
++      bool only_memory_phis = true;
++      for (gphi_iterator gsi = gsi_start_phis (bb); !gsi_end_p (gsi);
++	   gsi_next (&gsi))
++	only_memory_phis &= virtual_operand_p (gimple_phi_result (gsi.phi ()));
++      if (bb->loop_father != loop_outer (first.loop)
++	  || !single_pred_p (bb) || !single_succ_p (bb)
++	  || !only_memory_phis
++	  || (single_succ_edge (bb)->flags & EDGE_COMPLEX))
++	{
++	  if (dump_file && (dump_flags & TDF_DETAILS))
++	    fprintf (dump_file, "loop-fuse: loop %d: block %d after it is "
++		     "not a straight line (%d preds, %d succs)\n",
++		     first.loop->num, bb->index, EDGE_COUNT (bb->preds),
++		     EDGE_COUNT (bb->succs));
++	  return NULL;
++	}
++      between->safe_push (bb);
++      bb = single_succ (bb);
++    }
++  return NULL;
++}
++
++/* Is any value that LOOP computes used outside it?  */
++
++static bool
++has_live_out (class loop *loop)
++{
++  basic_block *bbs = get_loop_body (loop);
++  bool live = false;
++  for (unsigned i = 0; i < loop->num_nodes && !live; ++i)
++    {
++      auto check = [&] (tree name)
++	{
++	  if (!name || TREE_CODE (name) != SSA_NAME
++	      || virtual_operand_p (name))
++	    return;
++	  use_operand_p use_p;
++	  imm_use_iterator iter;
++	  FOR_EACH_IMM_USE_FAST (use_p, iter, name)
++	    {
++	      gimple *use = USE_STMT (use_p);
++	      if (!is_gimple_debug (use)
++		  && !flow_bb_inside_loop_p (loop, gimple_bb (use)))
++		live = true;
++	    }
++	};
++      for (gphi_iterator gsi = gsi_start_phis (bbs[i]); !gsi_end_p (gsi);
++	   gsi_next (&gsi))
++	check (gimple_phi_result (gsi.phi ()));
++      for (gimple_stmt_iterator gsi = gsi_start_bb (bbs[i]); !gsi_end_p (gsi);
++	   gsi_next (&gsi))
++	{
++	  ssa_op_iter it;
++	  tree def;
++	  FOR_EACH_SSA_TREE_OPERAND (def, gsi_stmt (gsi), it, SSA_OP_DEF)
++	    check (def);
++	}
++    }
++  free (bbs);
++  return live;
++}
++
++/* The statements of LOOP that read or write memory.  False if one of them
++   is not a plain load or store.  */
++
++static bool
++memory_statements (class loop *loop, vec<gimple *> *stmts)
++{
++  basic_block *bbs = get_loop_body (loop);
++  bool ok = true;
++  for (unsigned i = 0; i < loop->num_nodes && ok; ++i)
++    for (gimple_stmt_iterator gsi = gsi_start_bb (bbs[i]); !gsi_end_p (gsi);
++	 gsi_next (&gsi))
++      {
++	gimple *stmt = gsi_stmt (gsi);
++	if (is_gimple_debug (stmt) || !gimple_vuse (stmt))
++	  continue;
++	if (!gimple_assign_single_p (stmt)
++	    || gimple_has_volatile_ops (stmt)
++	    || stmt_could_throw_p (cfun, stmt))
++	  {
++	    ok = false;
++	    break;
++	  }
++	stmts->safe_push (stmt);
++      }
++  free (bbs);
++  return ok;
++}
++
++/* Can what is in the blocks BETWEEN be done before LOOP, whose memory
++   statements are MEMS?  */
++
++static bool
++can_hoist (const vec<basic_block> &between, class loop *loop,
++	   const vec<gimple *> &mems)
++{
++  for (basic_block bb : between)
++    for (gimple_stmt_iterator gsi = gsi_start_bb (bb); !gsi_end_p (gsi);
++	 gsi_next (&gsi))
++      {
++	gimple *stmt = gsi_stmt (gsi);
++	if (is_gimple_debug (stmt) || gimple_code (stmt) == GIMPLE_LABEL
++	    || gimple_code (stmt) == GIMPLE_PREDICT)
++	  continue;
++	if (!is_gimple_assign (stmt) || gimple_has_volatile_ops (stmt)
++	    || stmt_could_throw_p (cfun, stmt))
++	  return false;
++	/* It does not use what the loop computes.  */
++	ssa_op_iter it;
++	tree use;
++	FOR_EACH_SSA_TREE_OPERAND (use, stmt, it, SSA_OP_USE)
++	  {
++	    basic_block def_bb = gimple_bb (SSA_NAME_DEF_STMT (use));
++	    if (def_bb && flow_bb_inside_loop_p (loop, def_bb))
++	      return false;
++	  }
++	if (!gimple_vuse (stmt))
++	  continue;
++	/* And the loop does not touch the memory that it reads or
++	   writes.  */
++	if (!gimple_assign_single_p (stmt))
++	  return false;
++	if (gimple_vdef (stmt))
++	  {
++	    tree lhs = gimple_assign_lhs (stmt);
++	    for (gimple *m : mems)
++	      if (ref_maybe_used_by_stmt_p (m, lhs)
++		  || stmt_may_clobber_ref_p (m, lhs))
++		return false;
++	  }
++	else
++	  {
++	    tree rhs = gimple_assign_rhs1 (stmt);
++	    for (gimple *m : mems)
++	      if (gimple_vdef (m) && stmt_may_clobber_ref_p (m, rhs))
++		return false;
++	  }
++      }
++  return true;
++}
++
++/* The memory that STMT, a load or a store, accesses.  */
++
++static tree
++memory_ref (gimple *stmt)
++{
++  return (gimple_vdef (stmt) ? gimple_assign_lhs (stmt)
++	  : gimple_assign_rhs1 (stmt));
++}
++
++/* Do A in LA and B in LB go to the same address in each iteration, or
++   never to the same memory?  */
++
++static bool
++independent_or_in_step (gimple *a, class loop *la, gimple *b, class loop *lb)
++{
++  tree ra = memory_ref (a), rb = memory_ref (b);
++  data_reference_p da
++    = create_data_ref (loop_preheader_edge (la), la, ra, a,
++		       !gimple_vdef (a), false);
++  data_reference_p db
++    = create_data_ref (loop_preheader_edge (lb), lb, rb, b,
++		       !gimple_vdef (b), false);
++  bool ok = false;
++  if (DR_BASE_ADDRESS (da) && DR_BASE_ADDRESS (db)
++      && DR_OFFSET (da) && DR_OFFSET (db) && DR_INIT (da) && DR_INIT (db)
++      && DR_STEP (da) && DR_STEP (db)
++      && operand_equal_p (DR_BASE_ADDRESS (da), DR_BASE_ADDRESS (db), 0)
++      && operand_equal_p (DR_OFFSET (da), DR_OFFSET (db), 0)
++      && operand_equal_p (DR_INIT (da), DR_INIT (db), 0)
++      && operand_equal_p (DR_STEP (da), DR_STEP (db), 0)
++      && tree_fits_shwi_p (DR_STEP (da)) && !integer_zerop (DR_STEP (da))
++      && tree_fits_uhwi_p (TYPE_SIZE_UNIT (TREE_TYPE (ra)))
++      && tree_fits_uhwi_p (TYPE_SIZE_UNIT (TREE_TYPE (rb))))
++    {
++      unsigned HOST_WIDE_INT step = absu_hwi (tree_to_shwi (DR_STEP (da)));
++      ok = (tree_to_uhwi (TYPE_SIZE_UNIT (TREE_TYPE (ra))) <= step
++	    && tree_to_uhwi (TYPE_SIZE_UNIT (TREE_TYPE (rb))) <= step);
++    }
++  if (!ok)
++    ok = !refs_may_alias_p (ra, rb);
++  free_data_ref (da);
++  free_data_ref (db);
++  return ok;
++}
++
++/* May FIRST and SECOND be fused, with BETWEEN between them?  */
++
++static bool
++can_fuse (const fuse_loop &first, const fuse_loop &second,
++	  const vec<basic_block> &between)
++{
++  class loop *l1 = first.loop, *l2 = second.loop;
++  if (second.entry->src != (between.is_empty () ? first.exit->dest
++			    : between.last ())
++      && second.entry != first.exit)
++    return no (l1, "the next loop is not entered from here");
++  if (!single_succ_p (first.entry->src))
++    return no (l1, "no simple block before the loop");
++
++  /* The same number of times.  */
++  tree n1 = number_of_latch_executions (l1);
++  tree n2 = number_of_latch_executions (l2);
++  if (n1 == chrec_dont_know || n2 == chrec_dont_know
++      || chrec_contains_undetermined (n1) || !operand_equal_p (n1, n2, 0))
++    return no (l1, "not the same number of iterations as the next loop");
++
++  if (has_live_out (l1))
++    return no (l1, "a value that it computes is used after it");
++
++  auto_vec<gimple *> m1, m2;
++  if (!memory_statements (l1, &m1) || !memory_statements (l2, &m2))
++    return no (l1, "a statement that is not a plain load or store");
++  if (!can_hoist (between, l1, m1))
++    return no (l1, "what follows it cannot be done before it");
++
++  /* What the second loop's phis start with is there before the first.  */
++  for (gphi_iterator gsi = gsi_start_phis (second.header); !gsi_end_p (gsi);
++       gsi_next (&gsi))
++    {
++      tree init = PHI_ARG_DEF_FROM_EDGE (gsi.phi (), second.entry);
++      if (virtual_operand_p (gimple_phi_result (gsi.phi ())))
++	continue;
++      if (TREE_CODE (init) == SSA_NAME)
++	{
++	  basic_block def_bb = gimple_bb (SSA_NAME_DEF_STMT (init));
++	  if (def_bb && flow_bb_inside_loop_p (l1, def_bb))
++	    return no (l1, "the next loop starts with a value from it");
++	}
++    }
++
++  for (gimple *a : m1)
++    for (gimple *b : m2)
++      if ((gimple_vdef (a) || gimple_vdef (b))
++	  && !independent_or_in_step (a, l1, b, l2))
++	return no (l1, "the next loop may depend on a later iteration");
++  return true;
++}
++
++/* Makes FIRST and SECOND one loop.  */
++
++static void
++fuse (const fuse_loop &first, const fuse_loop &second,
++      const vec<basic_block> &between)
++{
++  basic_block h1 = first.header, h2 = second.header;
++  basic_block before = first.entry->src;
++
++  /* What the phis of the first header get from the end of an
++     iteration.  */
++  auto_vec<std::pair<gphi *, tree> > latch_args;
++  for (gphi_iterator gsi = gsi_start_phis (h1); !gsi_end_p (gsi);)
++    {
++      gphi *phi = gsi.phi ();
++      if (virtual_operand_p (gimple_phi_result (phi)))
++	{
++	  /* Memory is renamed afterwards.  */
++	  remove_phi_node (&gsi, false);
++	  continue;
++	}
++      latch_args.safe_push (std::make_pair
++			    (phi, PHI_ARG_DEF_FROM_EDGE (phi, first.latch)));
++      gsi_next (&gsi);
++    }
++
++  /* The phis of the second header move to the first.  */
++  struct moved { tree result, init, next; };
++  auto_vec<moved> phis;
++  for (gphi_iterator gsi = gsi_start_phis (h2); !gsi_end_p (gsi);)
++    {
++      gphi *phi = gsi.phi ();
++      if (!virtual_operand_p (gimple_phi_result (phi)))
++	phis.safe_push ({ gimple_phi_result (phi),
++			  PHI_ARG_DEF_FROM_EDGE (phi, second.entry),
++			  PHI_ARG_DEF_FROM_EDGE (phi, second.latch) });
++      remove_phi_node (&gsi, false);
++    }
++
++  /* A memory phi between the loops has one argument: what uses it uses
++     that.  Memory is renamed afterwards, but not names that are gone.  */
++  for (basic_block bb : between)
++    for (gphi_iterator gsi = gsi_start_phis (bb); !gsi_end_p (gsi);)
++      {
++	gphi *phi = gsi.phi ();
++	tree res = gimple_phi_result (phi);
++	tree arg = gimple_phi_arg_def (phi, 0);
++	imm_use_iterator iter;
++	gimple *use_stmt;
++	use_operand_p use_p;
++	FOR_EACH_IMM_USE_STMT (use_stmt, iter, res)
++	  FOR_EACH_IMM_USE_ON_STMT (use_p, iter)
++	    SET_USE (use_p, arg);
++	remove_phi_node (&gsi, true);
++      }
++
++  /* What stood between the loops is done before them.  */
++  gimple_stmt_iterator to = gsi_last_bb (before);
++  for (basic_block bb : between)
++    for (gimple_stmt_iterator gsi = gsi_start_bb (bb); !gsi_end_p (gsi);)
++      {
++	gimple *stmt = gsi_stmt (gsi);
++	if (is_gimple_debug (stmt) || gimple_code (stmt) == GIMPLE_LABEL
++	    || gimple_code (stmt) == GIMPLE_PREDICT)
++	  {
++	    gsi_next (&gsi);
++	    continue;
++	  }
++	gsi_move_after (&gsi, &to);
++      }
++
++  /* The first loop goes on into the second without a test.  */
++  gimple_stmt_iterator gsi = gsi_last_bb (first.exiting);
++  gsi_remove (&gsi, true);
++  basic_block old_latch = (first.stay == first.latch ? NULL
++			   : first.stay->dest);
++  remove_edge (first.exit);
++  first.stay->flags &= ~(EDGE_TRUE_VALUE | EDGE_FALSE_VALUE);
++  first.stay->flags |= EDGE_FALLTHRU;
++  first.stay->probability = profile_probability::always ();
++  remove_edge (second.entry);
++  redirect_edge_and_branch (first.stay, h2);
++  if (old_latch)
++    delete_basic_block (old_latch);
++  for (basic_block bb : between)
++    delete_basic_block (bb);
++
++  /* And the second goes back to the first.  */
++  edge back = redirect_edge_and_branch (second.latch, h1);
++  for (auto &p : latch_args)
++    add_phi_arg (p.first, p.second, back, UNKNOWN_LOCATION);
++  for (auto &p : phis)
++    {
++      gphi *phi = create_phi_node (p.result, h1);
++      add_phi_arg (phi, p.init, first.entry, UNKNOWN_LOCATION);
++      add_phi_arg (phi, p.next, back, UNKNOWN_LOCATION);
++    }
++}
++
++unsigned
++fuse_loops (function *fun)
++{
++  unsigned fused = 0;
++  bool again = true;
++  while (again)
++    {
++      again = false;
++      for (auto loop : loops_list (fun, LI_ONLY_INNERMOST))
++	{
++	  fuse_loop first, second;
++	  auto_vec<basic_block> between;
++	  if (!analyze (loop, &first))
++	    continue;
++	  class loop *next = next_loop (first, &between);
++	  if (!next || next == loop || !analyze (next, &second)
++	      || !can_fuse (first, second, between))
++	    continue;
++	  if (dump_file)
++	    fprintf (dump_file, "loop-fuse: loops %d and %d fused\n",
++		     loop->num, next->num);
++	  fuse (first, second, between);
++	  fused++;
++
++	  /* Everything that was known about the loops is out of date.  */
++	  free_dominance_info (CDI_DOMINATORS);
++	  free_dominance_info (CDI_POST_DOMINATORS);
++	  loops_state_set (LOOPS_NEED_FIXUP);
++	  mark_virtual_operands_for_renaming (fun);
++	  update_ssa (TODO_update_ssa_only_virtuals);
++	  cleanup_tree_cfg ();
++	  scev_reset ();
++	  again = true;
++	  break;
++	}
++    }
++  return fused;
++}
++
++const pass_data pass_data_loop_fuse =
++{
++  GIMPLE_PASS, /* type */
++  "lfuse", /* name */
++  OPTGROUP_LOOP, /* optinfo_flags */
++  TV_TREE_LOOP_FUSE, /* tv_id */
++  PROP_cfg | PROP_ssa, /* properties_required */
++  0, /* properties_provided */
++  0, /* properties_destroyed */
++  0, /* todo_flags_start */
++  0, /* todo_flags_finish */
++};
++
++class pass_loop_fuse : public gimple_opt_pass
++{
++public:
++  pass_loop_fuse (gcc::context *ctxt)
++    : gimple_opt_pass (pass_data_loop_fuse, ctxt)
++  {}
++
++  bool gate (function *) final override
++  {
++    return optimize && flag_lto_loop_fusion;
++  }
++
++  unsigned int execute (function *fun) final override
++  {
++    loop_optimizer_init (LOOPS_NORMAL | LOOPS_HAVE_RECORDED_EXITS);
++    unsigned fused = 0;
++    if (number_of_loops (fun) > 2)
++      {
++	scev_initialize ();
++	fused = fuse_loops (fun);
++	scev_finalize ();
++      }
++    loop_optimizer_finalize ();
++    return fused ? TODO_cleanup_cfg | TODO_update_ssa_only_virtuals : 0;
++  }
++}; // class pass_loop_fuse
++
++} // anon namespace
++
++gimple_opt_pass *
++make_pass_loop_fuse (gcc::context *ctxt)
++{
++  return new pass_loop_fuse (ctxt);
++}
+diff --git a/gcc/tree-pass.h b/gcc/tree-pass.h
+index 4bc93dbc1..594f22396 100644
+--- a/gcc/tree-pass.h
++++ b/gcc/tree-pass.h
+@@ -419,6 +419,7 @@ extern gimple_opt_pass *make_pass_early_thread_jumps (gcc::context *ctxt);
+ extern gimple_opt_pass *make_pass_split_crit_edges (gcc::context *ctxt);
+ extern gimple_opt_pass *make_pass_laddress (gcc::context *ctxt);
+ extern gimple_opt_pass *make_pass_pre (gcc::context *ctxt);
++extern gimple_opt_pass *make_pass_loop_fuse (gcc::context *ctxt);
+ extern unsigned int tail_merge_optimize (bool);
+ extern gimple_opt_pass *make_pass_profile (gcc::context *ctxt);
+ extern gimple_opt_pass *make_pass_strip_predict_hints (gcc::context *ctxt);
+-- 
+2.52.0
+

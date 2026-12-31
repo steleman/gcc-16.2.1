@@ -64,6 +64,8 @@ or one array: `unfold`, `nounfold`, `unconditional_stores`,
 loop or a function, or for a region between `push` and `pop`. It is
 implemented for C, and its spelling is shared with Clang.
 
+The eight commits are also in `loop-patches/` as patch files.
+
 The options are off by default. They are described, with measurements and
 with the cases in which they must not be used, in the documents on the
 branch `research-docs` (`flags_and_knobs.pdf` first).

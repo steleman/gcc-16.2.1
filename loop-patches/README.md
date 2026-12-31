@@ -1,0 +1,21 @@
+# The loop work, as patch files
+
+The eight patches of the loop work for GCC 16.2.1, in `-p1` form. They are
+the same changes as the commits on this branch that follow `main`, written
+out with `git format-patch`, and they apply in order to the tree of `main`
+(`git am`, or `patch -p1`).
+
+| Patch | Subject |
+|---|---|
+| 0001 | ipa: Add `-fremap-arrays`, heap arrays of records laid out as records of arrays |
+| 0002 | ipa-inline: Add `-flto-loop-fusion`: keep routines that are a loop inlinable |
+| 0003 | ipa: Flag versioning for `-flto-loop-fusion`, and inlining of loop routines |
+| 0004 | tree-optimization: Add a loop fusion pass for `-flto-loop-fusion` |
+| 0005 | tree-if-conv: Add `-fstore-loaded-memory` |
+| 0006 | vect: Add `-fruntime-overlap-check=<n>` |
+| 0007 | tree-optimization: Add loop unfolding, `-floop-unfolding` |
+| 0008 | c: Add `#pragma loopopt`, the loop options for one loop, function or array |
+
+Each patch begins with its description and its ChangeLog entries. The
+patches of the large code model series, which `main` already has, are in
+`../fpic-mcmodel-large-patches/`.
