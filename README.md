@@ -47,7 +47,7 @@ linker that implement the same sequences:
 
 ## The loop work on this branch
 
-This branch, `loop-work`, is `main` plus seven commits. They are not in the
+This branch, `loop-work`, is `main` plus eight commits. They are not in the
 RPMs.
 
 | Option | What it does |
@@ -57,6 +57,12 @@ RPMs.
 | `-fstore-loaded-memory` | Lets if-conversion store back what was loaded, so that the fused loops can be vectorized. Not safe in general. |
 | `-fruntime-overlap-check=`*n* | The number of run-time overlap tests the vectorizer may make for a loop. |
 | `-floop-unfolding` | Peels the first iterations of a loop whose variables are irregular only at the start. |
+
+`#pragma loopopt` says the same in the source, for one loop, one function
+or one array: `unfold`, `nounfold`, `unconditional_stores`,
+`overlap_checks(N)`, `fuse`, `nofuse`, `remap`, `noremap`, in front of a
+loop or a function, or for a region between `push` and `pop`. It is
+implemented for C, and its spelling is shared with Clang.
 
 The options are off by default. They are described, with measurements and
 with the cases in which they must not be used, in the documents on the
