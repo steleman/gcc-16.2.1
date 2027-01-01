@@ -1077,6 +1077,8 @@ enum annot_expr_kind {
 #define LOOPOPT_UNFOLD			1
 #define LOOPOPT_NOUNFOLD		2
 #define LOOPOPT_UNCONDITIONAL_STORES	4
+#define LOOPOPT_INTERCHANGE		8
+#define LOOPOPT_NOINTERCHANGE		16
 /* From this bit on: the N of overlap_checks(N), plus one.  */
 #define LOOPOPT_OVERLAP_CHECKS_SHIFT	8
 

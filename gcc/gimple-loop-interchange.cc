@@ -1706,7 +1706,18 @@ public:
 
   /* opt_pass methods: */
   opt_pass * clone () final override { return new pass_linterchange (m_ctxt); }
-  bool gate (function *) final override { return flag_loop_interchange; }
+  bool gate (function *fun) final override
+  {
+    if (flag_loop_interchange)
+      return true;
+    /* Without the option, for the loop nests that "#pragma loopopt
+       interchange" was given for.  */
+    if (loops_for_fn (fun))
+      for (auto loop : loops_list (fun, 0))
+	if (loop->loopopt & LOOPOPT_INTERCHANGE)
+	  return true;
+    return false;
+  }
   unsigned int execute (function *) final override;
 
 }; // class pass_linterchange
@@ -2093,6 +2104,15 @@ pass_linterchange::execute (function *fun)
   bool changed_p = false;
   for (auto loop : loops_list (cfun, LI_ONLY_INNERMOST))
     {
+      /* "#pragma loopopt interchange" and "nointerchange", on any loop
+	 around this one, come before the option.  */
+      unsigned said = 0;
+      for (class loop *l = loop; loop_outer (l); l = loop_outer (l))
+	said |= l->loopopt;
+      if ((said & LOOPOPT_NOINTERCHANGE)
+	  || !(flag_loop_interchange || (said & LOOPOPT_INTERCHANGE)))
+	continue;
+
       vec<loop_p> loop_nest = vNULL;
       vec<data_reference_p> datarefs = vNULL;
       vec<ddr_p> ddrs = vNULL;

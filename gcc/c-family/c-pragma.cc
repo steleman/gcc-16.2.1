@@ -1126,6 +1126,7 @@ handle_pragma_target(cpp_reader *)
    The items:
 
      unfold, nounfold			-floop-unfolding
+     interchange, nointerchange		-floop-interchange
      unconditional_stores		-fstore-loaded-memory
      overlap_checks(N)			-fruntime-overlap-check=N
      fuse, nofuse			-flto-loop-fusion
@@ -1164,6 +1165,8 @@ loopopt_add (loopopt_info *to, const loopopt_info &from)
   const unsigned low = (1u << LOOPOPT_OVERLAP_CHECKS_SHIFT) - 1;
   if (from.loop & (LOOPOPT_UNFOLD | LOOPOPT_NOUNFOLD))
     to->loop &= ~(LOOPOPT_UNFOLD | LOOPOPT_NOUNFOLD);
+  if (from.loop & (LOOPOPT_INTERCHANGE | LOOPOPT_NOINTERCHANGE))
+    to->loop &= ~(LOOPOPT_INTERCHANGE | LOOPOPT_NOINTERCHANGE);
   if (from.loop & ~low)
     to->loop &= low;
   to->loop |= from.loop;
@@ -1287,6 +1290,10 @@ handle_pragma_loopopt (cpp_reader *)
 	info.loop |= LOOPOPT_UNFOLD;
       else if (!strcmp (name, "nounfold"))
 	info.loop |= LOOPOPT_NOUNFOLD;
+      else if (!strcmp (name, "interchange"))
+	info.loop |= LOOPOPT_INTERCHANGE;
+      else if (!strcmp (name, "nointerchange"))
+	info.loop |= LOOPOPT_NOINTERCHANGE;
       else if (!strcmp (name, "unconditional_stores"))
 	info.loop |= LOOPOPT_UNCONDITIONAL_STORES;
       else if (!strcmp (name, "fuse"))

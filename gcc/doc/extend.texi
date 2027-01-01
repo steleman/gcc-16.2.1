@@ -10799,6 +10799,10 @@ The items are:
 @itemx nounfold
 Peel the first iterations of the loop as @option{-floop-unfolding} does,
 or do not.
+@item interchange
+@itemx nointerchange
+Consider the loop nest that the loop belongs to for loop interchange as
+@option{-floop-interchange} does, or leave it as it is.
 @item unconditional_stores
 For the loop, or for the loops of the function, what
 @option{-fstore-loaded-memory} says for the whole translation unit.  The
