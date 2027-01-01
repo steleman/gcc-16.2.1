@@ -1,6 +1,6 @@
 # The loop work, as patch files
 
-The eight patches of the loop work for GCC 16.2.1, in `-p1` form. They are
+The nine patches of the loop work for GCC 16.2.1, in `-p1` form. They are
 the same changes as the commits on this branch that follow `main`, written
 out with `git format-patch`, and they apply in order to the tree of `main`
 (`git am`, or `patch -p1`).
@@ -15,6 +15,7 @@ out with `git format-patch`, and they apply in order to the tree of `main`
 | 0006 | vect: Add `-fruntime-overlap-check=<n>` |
 | 0007 | tree-optimization: Add loop unfolding, `-floop-unfolding` |
 | 0008 | c: Add `#pragma loopopt`, the loop options for one loop, function or array |
+| 0009 | c: `#pragma loopopt interchange` and `nointerchange` |
 
 Each patch begins with its description and its ChangeLog entries. The
 patches of the large code model series, which `main` already has, are in

@@ -1,0 +1,209 @@
+From 34b2ef2cb30fcc8988491c6a48294ff5ec28a81d Mon Sep 17 00:00:00 2001
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Date: Thu, 31 Dec 2026 19:58:35 -0500
+Subject: [PATCH] c: #pragma loopopt interchange and nointerchange
+
+Two more items of "#pragma loopopt": loop interchange for the loop nest
+of one loop without -floop-interchange, and a nest that is left as it is
+where the option is given.  The pass runs for a function with a loop
+that asks, and takes only the nests that ask unless the option is on.
+
+gcc/ChangeLog:
+
+	* tree-core.h (LOOPOPT_INTERCHANGE, LOOPOPT_NOINTERCHANGE): New.
+	* gimple-loop-interchange.cc (pass_linterchange::gate): Run for a
+	function with a loop that asks.
+	(pass_linterchange::execute): Take the nests that ask, leave those
+	that refuse.
+	* doc/extend.texi (Loop-Specific Pragmas): Document the items.
+
+gcc/c-family/ChangeLog:
+
+	* c-pragma.cc (loopopt_add, handle_pragma_loopopt): Handle
+	interchange and nointerchange.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.dg/tree-ssa/loopopt-interchange-1.c: New.
+	* gcc.dg/tree-ssa/loopopt-interchange-2.c: New.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ gcc/c-family/c-pragma.cc                      |  7 +++++
+ gcc/doc/extend.texi                           |  4 +++
+ gcc/gimple-loop-interchange.cc                | 22 ++++++++++++++-
+ .../gcc.dg/tree-ssa/loopopt-interchange-1.c   | 27 +++++++++++++++++++
+ .../gcc.dg/tree-ssa/loopopt-interchange-2.c   | 26 ++++++++++++++++++
+ gcc/tree-core.h                               |  2 ++
+ 6 files changed, 87 insertions(+), 1 deletion(-)
+ create mode 100644 gcc/testsuite/gcc.dg/tree-ssa/loopopt-interchange-1.c
+ create mode 100644 gcc/testsuite/gcc.dg/tree-ssa/loopopt-interchange-2.c
+
+diff --git a/gcc/c-family/c-pragma.cc b/gcc/c-family/c-pragma.cc
+index 9ce0f5344..890dd112f 100644
+--- a/gcc/c-family/c-pragma.cc
++++ b/gcc/c-family/c-pragma.cc
+@@ -1126,6 +1126,7 @@ handle_pragma_target(cpp_reader *)
+    The items:
+ 
+      unfold, nounfold			-floop-unfolding
++     interchange, nointerchange		-floop-interchange
+      unconditional_stores		-fstore-loaded-memory
+      overlap_checks(N)			-fruntime-overlap-check=N
+      fuse, nofuse			-flto-loop-fusion
+@@ -1164,6 +1165,8 @@ loopopt_add (loopopt_info *to, const loopopt_info &from)
+   const unsigned low = (1u << LOOPOPT_OVERLAP_CHECKS_SHIFT) - 1;
+   if (from.loop & (LOOPOPT_UNFOLD | LOOPOPT_NOUNFOLD))
+     to->loop &= ~(LOOPOPT_UNFOLD | LOOPOPT_NOUNFOLD);
++  if (from.loop & (LOOPOPT_INTERCHANGE | LOOPOPT_NOINTERCHANGE))
++    to->loop &= ~(LOOPOPT_INTERCHANGE | LOOPOPT_NOINTERCHANGE);
+   if (from.loop & ~low)
+     to->loop &= low;
+   to->loop |= from.loop;
+@@ -1287,6 +1290,10 @@ handle_pragma_loopopt (cpp_reader *)
+ 	info.loop |= LOOPOPT_UNFOLD;
+       else if (!strcmp (name, "nounfold"))
+ 	info.loop |= LOOPOPT_NOUNFOLD;
++      else if (!strcmp (name, "interchange"))
++	info.loop |= LOOPOPT_INTERCHANGE;
++      else if (!strcmp (name, "nointerchange"))
++	info.loop |= LOOPOPT_NOINTERCHANGE;
+       else if (!strcmp (name, "unconditional_stores"))
+ 	info.loop |= LOOPOPT_UNCONDITIONAL_STORES;
+       else if (!strcmp (name, "fuse"))
+diff --git a/gcc/doc/extend.texi b/gcc/doc/extend.texi
+index 2e709459d..ac2b6c67b 100644
+--- a/gcc/doc/extend.texi
++++ b/gcc/doc/extend.texi
+@@ -10799,6 +10799,10 @@ The items are:
+ @itemx nounfold
+ Peel the first iterations of the loop as @option{-floop-unfolding} does,
+ or do not.
++@item interchange
++@itemx nointerchange
++Consider the loop nest that the loop belongs to for loop interchange as
++@option{-floop-interchange} does, or leave it as it is.
+ @item unconditional_stores
+ For the loop, or for the loops of the function, what
+ @option{-fstore-loaded-memory} says for the whole translation unit.  The
+diff --git a/gcc/gimple-loop-interchange.cc b/gcc/gimple-loop-interchange.cc
+index 8afb43c25..3b6217599 100644
+--- a/gcc/gimple-loop-interchange.cc
++++ b/gcc/gimple-loop-interchange.cc
+@@ -1706,7 +1706,18 @@ public:
+ 
+   /* opt_pass methods: */
+   opt_pass * clone () final override { return new pass_linterchange (m_ctxt); }
+-  bool gate (function *) final override { return flag_loop_interchange; }
++  bool gate (function *fun) final override
++  {
++    if (flag_loop_interchange)
++      return true;
++    /* Without the option, for the loop nests that "#pragma loopopt
++       interchange" was given for.  */
++    if (loops_for_fn (fun))
++      for (auto loop : loops_list (fun, 0))
++	if (loop->loopopt & LOOPOPT_INTERCHANGE)
++	  return true;
++    return false;
++  }
+   unsigned int execute (function *) final override;
+ 
+ }; // class pass_linterchange
+@@ -2093,6 +2104,15 @@ pass_linterchange::execute (function *fun)
+   bool changed_p = false;
+   for (auto loop : loops_list (cfun, LI_ONLY_INNERMOST))
+     {
++      /* "#pragma loopopt interchange" and "nointerchange", on any loop
++	 around this one, come before the option.  */
++      unsigned said = 0;
++      for (class loop *l = loop; loop_outer (l); l = loop_outer (l))
++	said |= l->loopopt;
++      if ((said & LOOPOPT_NOINTERCHANGE)
++	  || !(flag_loop_interchange || (said & LOOPOPT_INTERCHANGE)))
++	continue;
++
+       vec<loop_p> loop_nest = vNULL;
+       vec<data_reference_p> datarefs = vNULL;
+       vec<ddr_p> ddrs = vNULL;
+diff --git a/gcc/testsuite/gcc.dg/tree-ssa/loopopt-interchange-1.c b/gcc/testsuite/gcc.dg/tree-ssa/loopopt-interchange-1.c
+new file mode 100644
+index 000000000..fec32f381
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/tree-ssa/loopopt-interchange-1.c
+@@ -0,0 +1,27 @@
++/* "#pragma loopopt interchange": loop interchange for one loop nest,
++   without -floop-interchange.  The nests walk the arrays column by
++   column.  */
++/* { dg-do compile } */
++/* { dg-options "-O2 -fno-ipa-icf -fdump-tree-linterchange-details" } */
++
++#define N 1000
++double a[N][N], b[N][N], c[N][N], d[N][N];
++
++void
++marked (void)
++{
++#pragma loopopt interchange
++  for (int j = 0; j < N; j++)
++    for (int i = 0; i < N; i++)
++      c[i][j] = a[i][j] + b[i][j];
++}
++
++void
++plain (void)
++{
++  for (int j = 0; j < N; j++)
++    for (int i = 0; i < N; i++)
++      d[i][j] = a[i][j] + b[i][j];
++}
++
++/* { dg-final { scan-tree-dump-times "Loop_pair<outer:., inner:.> is interchanged" 1 "linterchange" } } */
+diff --git a/gcc/testsuite/gcc.dg/tree-ssa/loopopt-interchange-2.c b/gcc/testsuite/gcc.dg/tree-ssa/loopopt-interchange-2.c
+new file mode 100644
+index 000000000..374d4ef61
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/tree-ssa/loopopt-interchange-2.c
+@@ -0,0 +1,26 @@
++/* With -floop-interchange, "#pragma loopopt nointerchange" keeps a loop
++   nest as it is.  */
++/* { dg-do compile } */
++/* { dg-options "-O2 -floop-interchange -fno-ipa-icf -fdump-tree-linterchange-details" } */
++
++#define N 1000
++double a[N][N], b[N][N], c[N][N], d[N][N];
++
++void
++interchanged (void)
++{
++  for (int j = 0; j < N; j++)
++    for (int i = 0; i < N; i++)
++      c[i][j] = a[i][j] + b[i][j];
++}
++
++void
++refused (void)
++{
++#pragma loopopt nointerchange
++  for (int j = 0; j < N; j++)
++    for (int i = 0; i < N; i++)
++      d[i][j] = a[i][j] - b[i][j];
++}
++
++/* { dg-final { scan-tree-dump-times "Loop_pair<outer:., inner:.> is interchanged" 1 "linterchange" } } */
+diff --git a/gcc/tree-core.h b/gcc/tree-core.h
+index 9255966c4..beb3f3f1b 100644
+--- a/gcc/tree-core.h
++++ b/gcc/tree-core.h
+@@ -1077,6 +1077,8 @@ enum annot_expr_kind {
+ #define LOOPOPT_UNFOLD			1
+ #define LOOPOPT_NOUNFOLD		2
+ #define LOOPOPT_UNCONDITIONAL_STORES	4
++#define LOOPOPT_INTERCHANGE		8
++#define LOOPOPT_NOINTERCHANGE		16
+ /* From this bit on: the N of overlap_checks(N), plus one.  */
+ #define LOOPOPT_OVERLAP_CHECKS_SHIFT	8
+ 
+-- 
+2.52.0
+
