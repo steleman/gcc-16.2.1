@@ -13,7 +13,7 @@ proposed to the GCC project.
 | Branch | Contents |
 |---|---|
 | `main` | The tarball, Fedora's patches, and the nine patches of the large code model series. The first set of RPMs (`lpic1`) was built from it. |
-| `loop-work` | `main` plus seventeen patches for loop optimizations: array remapping, loop fusion at link time, loop unfolding, three supporting options, `#pragma loopopt`, and loop interchange of the matrix product. The current RPMs (`lpic2.loop1`) are built from the first nine. |
+| `loop-work` | `main` plus eighteen patches for loop optimizations: array remapping, loop fusion at link time, loop unfolding, three supporting options, `#pragma loopopt`, and loop interchange of the matrix product. The current RPMs (`lpic2.loop1`) are built from the first nine. |
 | `research-docs` | The documents (LaTeX and PDF) that describe the loop work in GCC and LLVM. No source. |
 
 ## How `main` is built up
@@ -47,8 +47,8 @@ linker that implement the same sequences:
 
 ## The loop work on this branch
 
-This branch, `loop-work`, is `main` plus seventeen commits. The current RPMs
-are built from the first nine; the last eight (2 to 4 January 2027) are
+This branch, `loop-work`, is `main` plus eighteen commits. The current RPMs
+are built from the first nine; the last nine (2 to 5 January 2027) are
 not in them.
 
 | Option | What it does |
@@ -71,7 +71,10 @@ items, such as `polyhedral`, are accepted and do nothing.
 one function that follow one another: those with the same number are
 fused, without an option. The fusion pass now takes loop nests, for
 declared arrays whose rows the nests go through alike. Three nests of
-3000 x 3000 doubles: 0.50 s apart, 0.29 s fused.
+3000 x 3000 doubles: 0.50 s apart, 0.29 s fused. Nests whose arrays are
+reached through pointers (patch 0018) get a second version each and one
+test at run time in front of the group, and the copies run if two arrays
+overlap: 0.60 s apart, 0.41 s fused.
 
 **Loop interchange of the matrix product** (patch 0010) needs no option:
 it changes the interchange pass that `-O3` already runs. The pass refused
@@ -98,7 +101,7 @@ more pages than `--param loop-interchange-tlb-entries` (1536). Without
 this rule PolyBench's syrk was 11 per cent slower; with it no kernel of
 the 30 is slower than without interchange.
 
-The seventeen commits are also in `loop-patches/` as patch files. The first
+The eighteen commits are also in `loop-patches/` as patch files. The first
 nine are in `rpm/loop-patches/` under the names that the spec file gives
 them.
 
@@ -110,8 +113,8 @@ branch `research-docs` (`flags_and_knobs.pdf` first).
 series.** Array remapping and loop fusion were each developed on one
 program (519.lbm_r and libquantum 0.2.4) and have a few tests of their
 own. GCC's execution tests were run with `-floop-unfolding` only. All of GCC's C
-test suite (`make check-gcc`) was run on this branch on 4 January 2027
-and compared with `main`: 216,372 passes, and no failure that `main`
+test suite (`make check-gcc`) was run on this branch on 5 January 2027
+and compared with `main`: 216,382 passes, and no failure that `main`
 does not have. That says the options do no harm when they are off; it
 says little about them when they are on.
 

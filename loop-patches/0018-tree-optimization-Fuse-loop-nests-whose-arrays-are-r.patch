@@ -1,0 +1,793 @@
+From f7b9c965880f015f260cc67a40dcb541a33076d1 Mon Sep 17 00:00:00 2001
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Date: Sat, 2 Jan 2027 12:12:21 -0500
+Subject: [PATCH] tree-optimization: Fuse loop nests whose arrays are reached
+ through pointers
+
+Loop nests were fused only for declared arrays: through pointers a store
+in one nest may be a store to what another nest reads, and nothing is
+known of it.
+
+The loops of a fusion group that follow one another and could be fused
+if their arrays were apart now get a second version each, and one test
+in front of the first of them compares the ranges of addresses that the
+loops use of each array.  If the arrays are apart, the loops run that are
+then fused, one straight after the other; if two of them overlap, the
+copies run, as the loops ran before.  The copies are never fused.  What
+the test found is kept for the loops inside the fused loops, which are
+fused after them.  --param loop-interchange-max-overlap-checks is the
+most pairs of arrays that are tested; 0 turns this off as well.
+
+For one array that two nests reach through one pointer there is a rule
+as for declared arrays: the pointer moves by the same constant step in
+each iteration of the two outer loops, and what the loops inside use
+fits into one step, so that each iteration has a row of its own.
+
+The range of a value and of the addresses of a memory reference in a
+loop nest are now functions of gimple-loop-interchange.cc that
+tree-loop-fuse.cc uses as well.
+
+Three nests of 3000 x 3000 doubles over four arrays, all through
+pointers, x86-64, -O3 -march=native, one thread: 0.60 s apart, 0.53 s
+with two fused, 0.41 s with all three.  The results are those of -O0
+for arrays that are apart and for arrays that overlap in five ways.
+libquantum with -flto-loop-fusion is as it was: 84 fusions, no test.
+All of check-gcc: 216,382 passes, and the failures of the tree before
+the loop work.
+
+gcc/ChangeLog:
+
+	* tree-data-ref.h (loop_nest_chrec_bounds, loop_nest_ref_range):
+	Declare.
+	* gimple-loop-interchange.cc (loop_nest_chrec_bounds): Rename from
+	chrec_bounds and export.
+	(loop_nest_ref_range): New, from overlap_range.
+	(overlap_range): Use it.
+	* tree-loop-fuse.cc (apart_pair, known_apart, kept_apart)
+	(kept_apart_p, fuse_range, bases_known_apart, apart_by_test)
+	(row_through_pointer, record_fuse_test, tests_between)
+	(version_for_fusion): New.
+	(independent_or_in_step): Use apart_by_test.
+	(independent_or_in_same_row): Use row_through_pointer.
+	(can_fuse): Record tests at run time.
+	(fuse_loops): Version the loops of a group that need a test.
+	(pass_loop_fuse::execute): Clear what is known.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.dg/tree-ssa/loopopt-fuse-group-2.c: New test.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ gcc/gimple-loop-interchange.cc                |  48 +-
+ .../gcc.dg/tree-ssa/loopopt-fuse-group-2.c    |  82 ++++
+ gcc/tree-data-ref.h                           |   6 +
+ gcc/tree-loop-fuse.cc                         | 438 +++++++++++++++++-
+ 4 files changed, 550 insertions(+), 24 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/tree-ssa/loopopt-fuse-group-2.c
+
+diff --git a/gcc/gimple-loop-interchange.cc b/gcc/gimple-loop-interchange.cc
+index adca3122b..98f50f11a 100644
+--- a/gcc/gimple-loop-interchange.cc
++++ b/gcc/gimple-loop-interchange.cc
+@@ -1190,8 +1190,8 @@ static vec<std::pair<unsigned, unsigned> > overlap_pairs;
+    CHREC must be built of evolutions in loops of NEST with constant steps
+    and with numbers of iterations that do not change in NEST.  */
+ 
+-static bool
+-chrec_bounds (tree chrec, class loop *nest, tree *low, tree *high)
++bool
++loop_nest_chrec_bounds (tree chrec, class loop *nest, tree *low, tree *high)
+ {
+   if (chrec == chrec_dont_know || chrec_contains_undetermined (chrec))
+     return false;
+@@ -1226,17 +1226,20 @@ chrec_bounds (tree chrec, class loop *nest, tree *low, tree *high)
+   /* A step downwards is a large unsigned number.  */
+   bool down = tree_int_cst_sign_bit (step);
+   tree unused;
+-  return (chrec_bounds (down ? last : first, nest, low, &unused)
+-	  && chrec_bounds (down ? first : last, nest, &unused, high));
++  return (loop_nest_chrec_bounds (down ? last : first, nest, low, &unused)
++	  && loop_nest_chrec_bounds (down ? first : last, nest, &unused, high));
+ }
+ 
+-/* The array that DR is in and the range of addresses that it uses of it
+-   in the loop nest NEST.  */
++/* The array that the memory reference REF of STMT is in, and the range of
++   addresses that it uses of it in the loop nest NEST: *BASE tells one
++   array from another, *LOW is the first address and *HIGH the one past
++   the last.  False if they are not known.  */
+ 
+-static bool
+-overlap_range (data_reference_p dr, class loop *nest, overlap_base *range)
++bool
++loop_nest_ref_range (tree ref, gimple *stmt, class loop *nest, tree *base,
++		     tree *low_p, tree *high_p)
+ {
+-  tree mem = DR_REF (dr);
++  tree mem = ref;
+   while (handled_component_p (mem))
+     mem = TREE_OPERAND (mem, 0);
+   tree size = TYPE_SIZE_UNIT (TREE_TYPE (mem));
+@@ -1246,23 +1249,23 @@ overlap_range (data_reference_p dr, class loop *nest, overlap_base *range)
+   if (DECL_P (mem))
+     {
+       /* A declared array: all of it.  */
+-      low = high = range->base = build_fold_addr_expr (mem);
++      low = high = *base = build_fold_addr_expr (mem);
+     }
+   else if (TREE_CODE (mem) == MEM_REF)
+     {
+       /* Through a pointer: the values that the pointer takes, and from
+ 	 each the extent of what it points to.  */
+-      class loop *loop = gimple_bb (DR_STMT (dr))->loop_father;
++      class loop *loop = gimple_bb (stmt)->loop_father;
+       tree ptr = TREE_OPERAND (mem, 0);
+       tree ev = analyze_scalar_evolution (loop, ptr);
+       ev = instantiate_scev (loop_preheader_edge (nest), loop, ev);
+-      if (!chrec_bounds (ev, nest, &low, &high))
++      if (!loop_nest_chrec_bounds (ev, nest, &low, &high))
+ 	return false;
+       tree start = initial_condition (ev), offset;
+       STRIP_NOPS (start);
+-      split_constant_offset (start, &range->base, &offset);
+-      STRIP_NOPS (range->base);
+-      if (!POINTER_TYPE_P (TREE_TYPE (range->base)))
++      split_constant_offset (start, base, &offset);
++      STRIP_NOPS (*base);
++      if (!POINTER_TYPE_P (TREE_TYPE (*base)))
+ 	return false;
+       tree memoff = fold_convert (sizetype, TREE_OPERAND (mem, 1));
+       low = fold_build_pointer_plus (low, memoff);
+@@ -1270,12 +1273,21 @@ overlap_range (data_reference_p dr, class loop *nest, overlap_base *range)
+     }
+   else
+     return false;
+-  range->low = fold_convert (ptr_type_node, low);
+-  range->high = fold_convert (ptr_type_node,
+-			      fold_build_pointer_plus (high, size));
++  *low_p = fold_convert (ptr_type_node, low);
++  *high_p = fold_convert (ptr_type_node,
++			  fold_build_pointer_plus (high, size));
+   return true;
+ }
+ 
++/* The same for a data reference.  */
++
++static bool
++overlap_range (data_reference_p dr, class loop *nest, overlap_base *range)
++{
++  return loop_nest_ref_range (DR_REF (dr), DR_STMT (dr), nest, &range->base,
++			      &range->low, &range->high);
++}
++
+ /* A and B have a dependence of which nothing is known.  If they are in
+    different arrays whose ranges in NEST can be computed, records the pair
+    for a test at run time and returns true.  */
+diff --git a/gcc/testsuite/gcc.dg/tree-ssa/loopopt-fuse-group-2.c b/gcc/testsuite/gcc.dg/tree-ssa/loopopt-fuse-group-2.c
+new file mode 100644
+index 000000000..887b20035
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/tree-ssa/loopopt-fuse-group-2.c
+@@ -0,0 +1,82 @@
++/* "#pragma loopopt fuse_group(N)" for loop nests whose arrays are reached
++   through pointers.  Nothing says that the arrays are apart, so the nests
++   of the group get a second version each, and one test at run time in
++   front of them all compares the ranges of addresses: the nests that are
++   fused run if the arrays are apart, the copies if two of them overlap.
++   The results are right either way.  */
++/* { dg-do run } */
++/* { dg-options "-O2 -fno-tree-vectorize -fdump-tree-lfuse-details" } */
++
++#define N 100
++
++__attribute__((noipa)) void
++kernel (double *a, double *b, double *c, double *d)
++{
++#pragma loopopt fuse_group(1)
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      a[i * N + j] = b[i * N + j] * 2.0 + 1.0;
++#pragma loopopt fuse_group(1)
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      c[i * N + j] = a[i * N + j] * a[i * N + j];
++#pragma loopopt fuse_group(1)
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      d[i * N + j] = c[i * N + j] + b[i * N + j];
++}
++
++__attribute__((noipa, optimize ("O0"))) void
++reference (double *a, double *b, double *c, double *d)
++{
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      a[i * N + j] = b[i * N + j] * 2.0 + 1.0;
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      c[i * N + j] = a[i * N + j] * a[i * N + j];
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      d[i * N + j] = c[i * N + j] + b[i * N + j];
++}
++
++static double buf[2][5 * N * N];
++
++int
++main (void)
++{
++  for (int which = 0; which < 6; which++)
++    {
++      double *p[2][4];
++      for (int v = 0; v < 2; v++)
++	{
++	  for (int i = 0; i < 5 * N * N; i++)
++	    buf[v][i] = ((i * 7) % 13) / 8.0;
++	  /* Apart, or overlapping in one of five ways.  */
++	  double *a = buf[v], *b = buf[v] + N * N, *c = buf[v] + 2 * N * N;
++	  double *d = buf[v] + 3 * N * N;
++	  if (which == 1)
++	    c = a + N;
++	  if (which == 2)
++	    d = c + 5;
++	  if (which == 3)
++	    a = b;
++	  if (which == 4)
++	    d = a + N * N / 2;
++	  if (which == 5)
++	    c = b - N;
++	  p[v][0] = a, p[v][1] = b, p[v][2] = c, p[v][3] = d;
++	}
++      kernel (p[0][0], p[0][1], p[0][2], p[0][3]);
++      reference (p[1][0], p[1][1], p[1][2], p[1][3]);
++      for (int i = 0; i < 5 * N * N; i++)
++	if (buf[0][i] != buf[1][i])
++	  __builtin_abort ();
++    }
++  return 0;
++}
++
++/* One test for the three nests, and four fusions: two of outer loops and
++   two of the loops inside them.  */
++/* { dg-final { scan-tree-dump-times "3 loops from loop \[0-9\]+ on are versioned: 6 pairs of arrays are tested" 1 "lfuse" } } */
++/* { dg-final { scan-tree-dump-times "loops \[0-9\]+ and \[0-9\]+ fused" 4 "lfuse" } } */
+diff --git a/gcc/tree-data-ref.h b/gcc/tree-data-ref.h
+index 79d556822..827760b3b 100644
+--- a/gcc/tree-data-ref.h
++++ b/gcc/tree-data-ref.h
+@@ -789,4 +789,10 @@ lambda_matrix_new (int m, int n, struct obstack *lambda_obstack)
+   return mat;
+ }
+ 
++/* In gimple-loop-interchange.cc: the range of a value and of the addresses
++   of a memory reference in a whole loop nest.  */
++extern bool loop_nest_chrec_bounds (tree, class loop *, tree *, tree *);
++extern bool loop_nest_ref_range (tree, gimple *, class loop *, tree *,
++				 tree *, tree *);
++
+ #endif  /* GCC_TREE_DATA_REF_H  */
+diff --git a/gcc/tree-loop-fuse.cc b/gcc/tree-loop-fuse.cc
+index 09102f913..0a60bc0f3 100644
+--- a/gcc/tree-loop-fuse.cc
++++ b/gcc/tree-loop-fuse.cc
+@@ -81,6 +81,10 @@ along with GCC; see the file COPYING3.  If not see
+ #include "cgraph.h"
+ #include "stringpool.h"
+ #include "attribs.h"
++#include "tree-chrec.h"
++#include "gimplify.h"
++#include "gimplify-me.h"
++#include "cfgloopmanip.h"
+ 
+ namespace {
+ 
+@@ -303,6 +307,136 @@ memory_ref (gimple *stmt)
+ 	  : gimple_assign_rhs1 (stmt));
+ }
+ 
++/* Arrays that a test at run time has found to be apart.
++
++   Two loops whose arrays are reached through pointers can be fused only if
++   a store through one pointer is not a store to what another points to,
++   and that is not known.  Where the ranges of addresses that the loops use
++   of each array can be computed in front of them, the loops get a second
++   version, in front of which a test compares the ranges; the version for
++   arrays that are apart is the one that is fused, and the other runs if
++   two of them overlap.  What the test found holds for the loops inside the
++   fused loop as well, so it is kept here: HEADER is the header of the
++   loop that it holds in.  */
++
++struct apart_pair
++{
++  basic_block header;
++  tree a, b;
++};
++
++static vec<apart_pair> known_apart;
++
++/* The headers of the loops that run if arrays overlap: the copies, which
++   stay as they are.  */
++
++static vec<basic_block> kept_apart;
++
++/* Is LOOP such a copy, or inside one?  */
++
++static bool
++kept_apart_p (class loop *loop)
++{
++  for (; loop && loop->num; loop = loop_outer (loop))
++    if (kept_apart.contains (loop->header))
++      return true;
++  return false;
++}
++
++/* An array that is to be tested, and the pairs that are.  */
++
++struct fuse_range
++{
++  tree base;
++  tree low, high;
++};
++
++/* Are the arrays BASE_A and BASE_B known to be apart in LOOP?  */
++
++static bool
++bases_known_apart (class loop *loop, tree base_a, tree base_b)
++{
++  for (; loop && loop->num; loop = loop_outer (loop))
++    for (const apart_pair &p : known_apart)
++      if (p.header == loop->header
++	  && ((operand_equal_p (p.a, base_a, 0)
++	       && operand_equal_p (p.b, base_b, 0))
++	      || (operand_equal_p (p.a, base_b, 0)
++		  && operand_equal_p (p.b, base_a, 0))))
++	return true;
++  return false;
++}
++
++/* Are A and B, both in a loop inside which a test at run time holds, in
++   arrays that the test found to be apart?  */
++
++static bool
++apart_by_test (gimple *a, gimple *b)
++{
++  if (known_apart.is_empty ())
++    return false;
++  class loop *la = gimple_bb (a)->loop_father;
++  class loop *lb = gimple_bb (b)->loop_father;
++  for (class loop *nest = la; nest && nest->num; nest = loop_outer (nest))
++    {
++      if (nest != lb && !flow_loop_nested_p (nest, lb))
++	continue;
++      tree base_a, base_b, low, high;
++      if (loop_nest_ref_range (memory_ref (a), a, nest, &base_a, &low, &high)
++	  && loop_nest_ref_range (memory_ref (b), b, nest, &base_b, &low,
++				  &high)
++	  && bases_known_apart (nest, base_a, base_b))
++	return true;
++    }
++  return false;
++}
++
++/* REF of STMT is reached through a pointer that moves by a constant *STEP
++   in each iteration of NEST, a loop with loops inside it: a row for each
++   iteration.  *BASE is the pointer in the first iteration, and the bytes
++   from *LOW up to *HIGH from it are what the loops inside use of a row.  */
++
++static bool
++row_through_pointer (tree ref, gimple *stmt, class loop *nest, tree *base,
++		     tree *step, HOST_WIDE_INT *low, HOST_WIDE_INT *high)
++{
++  tree mem = ref;
++  while (handled_component_p (mem))
++    mem = TREE_OPERAND (mem, 0);
++  if (TREE_CODE (mem) != MEM_REF)
++    return false;
++  tree size = TYPE_SIZE_UNIT (TREE_TYPE (mem));
++  if (!size || !tree_fits_shwi_p (size)
++      || !tree_fits_shwi_p (TREE_OPERAND (mem, 1)))
++    return false;
++  class loop *loop = gimple_bb (stmt)->loop_father;
++  tree ev = analyze_scalar_evolution (loop, TREE_OPERAND (mem, 0));
++  ev = instantiate_scev (loop_preheader_edge (nest), loop, ev);
++  if (ev == chrec_dont_know || chrec_contains_undetermined (ev)
++      || !tree_contains_chrecs (ev, NULL))
++    return false;
++  *step = evolution_part_in_loop_num (ev, nest->num);
++  if (!*step || TREE_CODE (*step) != INTEGER_CST || integer_zerop (*step)
++      || !tree_fits_shwi_p (*step))
++    return false;
++  tree row = initial_condition_in_loop_num (ev, nest->num);
++  tree first, last, base_first, base_last, off_first, off_last;
++  if (!loop_nest_chrec_bounds (row, nest, &first, &last))
++    return false;
++  split_constant_offset (first, &base_first, &off_first);
++  split_constant_offset (last, &base_last, &off_last);
++  STRIP_NOPS (base_first);
++  STRIP_NOPS (base_last);
++  if (!operand_equal_p (base_first, base_last, 0)
++      || !tree_fits_shwi_p (off_first) || !tree_fits_shwi_p (off_last))
++    return false;
++  *base = base_first;
++  HOST_WIDE_INT memoff = tree_to_shwi (TREE_OPERAND (mem, 1));
++  *low = tree_to_shwi (off_first) + memoff;
++  *high = tree_to_shwi (off_last) + memoff + tree_to_shwi (size);
++  return true;
++}
++
+ /* Do A in LA and B in LB go to the same address in each iteration, or
+    never to the same memory?  */
+ 
+@@ -334,6 +468,8 @@ independent_or_in_step (gimple *a, class loop *la, gimple *b, class loop *lb)
+     }
+   if (!ok)
+     ok = !refs_may_alias_p (ra, rb);
++  if (!ok)
++    ok = apart_by_test (a, b);
+   free_data_ref (da);
+   free_data_ref (db);
+   return ok;
+@@ -385,9 +521,74 @@ independent_or_in_same_row (gimple *a, class loop *la, gimple *b,
+       }
+   free_data_ref (da);
+   free_data_ref (db);
++
++  /* Or through one pointer to the same row: what the loops inside use of
++     the row of A and of the row of B fits between two rows.  */
++  tree base_a, base_b, step_a, step_b;
++  HOST_WIDE_INT low_a, high_a, low_b, high_b;
++  if (!ok
++      && row_through_pointer (ra, a, la, &base_a, &step_a, &low_a, &high_a)
++      && row_through_pointer (rb, b, lb, &base_b, &step_b, &low_b, &high_b)
++      && operand_equal_p (base_a, base_b, 0)
++      && tree_int_cst_equal (step_a, step_b)
++      && tree_to_shwi (step_a) > 0
++      && MAX (high_a, high_b) - MIN (low_a, low_b) <= tree_to_shwi (step_a))
++    ok = true;
+   return ok;
+ }
+ 
++/* A in L1 and B in L2 may be to the same memory.  If they are in different
++   arrays whose ranges of addresses in the two loops can be computed, notes
++   the two arrays in RANGES and the pair in PAIRS, for a test at run time,
++   and returns true.  */
++
++static bool
++record_fuse_test (gimple *a, class loop *l1, gimple *b, class loop *l2,
++		  vec<fuse_range> *ranges,
++		  vec<std::pair<unsigned, unsigned> > *pairs)
++{
++  if (!ranges || param_loop_interchange_max_overlap_checks == 0)
++    return false;
++  fuse_range r[2];
++  if (!loop_nest_ref_range (memory_ref (a), a, l1, &r[0].base, &r[0].low,
++			    &r[0].high)
++      || !loop_nest_ref_range (memory_ref (b), b, l2, &r[1].base, &r[1].low,
++			       &r[1].high)
++      || operand_equal_p (r[0].base, r[1].base, 0))
++    return false;
++  /* A test that was made for these loops already.  */
++  if (bases_known_apart (l1, r[0].base, r[1].base))
++    return true;
++  unsigned idx[2];
++  for (int k = 0; k < 2; ++k)
++    {
++      unsigned i;
++      for (i = 0; i < ranges->length (); ++i)
++	if (operand_equal_p ((*ranges)[i].base, r[k].base, 0))
++	  break;
++      if (i == ranges->length ())
++	ranges->safe_push (r[k]);
++      else
++	{
++	  (*ranges)[i].low = fold_build2 (MIN_EXPR, ptr_type_node,
++					  (*ranges)[i].low, r[k].low);
++	  (*ranges)[i].high = fold_build2 (MAX_EXPR, ptr_type_node,
++					   (*ranges)[i].high, r[k].high);
++	}
++      idx[k] = i;
++    }
++  std::pair<unsigned, unsigned> pair (MIN (idx[0], idx[1]),
++				      MAX (idx[0], idx[1]));
++  if (!pairs->contains (pair))
++    {
++      if (pairs->length ()
++	  >= (unsigned) param_loop_interchange_max_overlap_checks)
++	return false;
++      pairs->safe_push (pair);
++    }
++  return true;
++}
++
+ /* The group that "#pragma loopopt fuse_group(N)" gave LOOP or a loop
+    around it, plus one; 0 if none.  */
+ 
+@@ -400,11 +601,14 @@ fuse_group (class loop *loop)
+   return 0;
+ }
+ 
+-/* May FIRST and SECOND be fused, with BETWEEN between them?  */
++/* May FIRST and SECOND be fused, with BETWEEN between them?  If that
++   takes arrays to be apart that are not known to be, they are put into
++   RANGES and PAIRS for a test at run time.  */
+ 
+ static bool
+ can_fuse (const fuse_loop &first, const fuse_loop &second,
+-	  const vec<basic_block> &between)
++	  const vec<basic_block> &between, vec<fuse_range> *ranges,
++	  vec<std::pair<unsigned, unsigned> > *pairs)
+ {
+   class loop *l1 = first.loop, *l2 = second.loop;
+   if (second.entry->src != (between.is_empty () ? first.exit->dest
+@@ -450,7 +654,8 @@ can_fuse (const fuse_loop &first, const fuse_loop &second,
+     for (gimple *b : m2)
+       if ((gimple_vdef (a) || gimple_vdef (b))
+ 	  && !(nests ? independent_or_in_same_row (a, l1, b, l2)
+-	       : independent_or_in_step (a, l1, b, l2)))
++	       : independent_or_in_step (a, l1, b, l2))
++	  && !record_fuse_test (a, l1, b, l2, ranges, pairs))
+ 	return no (l1, "the next loop may depend on a later iteration");
+   return true;
+ }
+@@ -592,6 +797,154 @@ fuse (const fuse_loop &first, const fuse_loop &second,
+     }
+ }
+ 
++/* Notes in RANGES and PAIRS the tests at run time that fusing L1 with a
++   later loop L2 takes, for the pairs of a store in one and a load or store
++   in the other that may be to the same memory.  False if a pair cannot be
++   tested.  */
++
++static bool
++tests_between (class loop *l1, class loop *l2, vec<fuse_range> *ranges,
++	       vec<std::pair<unsigned, unsigned> > *pairs)
++{
++  auto_vec<gimple *> m1, m2;
++  if (!memory_statements (l1, &m1) || !memory_statements (l2, &m2))
++    return false;
++  bool nests = l1->inner || l2->inner;
++  for (gimple *a : m1)
++    for (gimple *b : m2)
++      if ((gimple_vdef (a) || gimple_vdef (b))
++	  && !(nests ? independent_or_in_same_row (a, l1, b, l2)
++	       : independent_or_in_step (a, l1, b, l2))
++	  && !record_fuse_test (a, l1, b, l2, ranges, pairs))
++	return false;
++  return true;
++}
++
++/* The loops of CHAIN follow one another and can be fused if the arrays of
++   RANGES are apart as PAIRS says.  Gives each loop a second version and
++   puts a test in front of the first: if the arrays are apart, the loops
++   run that are left to be fused, one straight after the other; if not,
++   the copies run, as the loops ran before.  What stood in BETWEEN, the
++   blocks between the loops, is moved in front.  False if that cannot be
++   done; the function may have been changed all the same.  */
++
++static bool
++version_for_fusion (function *fun, const vec<fuse_loop> &chain,
++		    const vec<basic_block> &between,
++		    const vec<fuse_range> &ranges,
++		    const vec<std::pair<unsigned, unsigned> > &pairs)
++{
++  basic_block before = chain[0].entry->src;
++
++  /* What stood between the loops is done before them; it has been seen
++     that it may be.  The ranges of the later loops may need it.  */
++  gimple_stmt_iterator to = gsi_last_bb (before);
++  for (basic_block bb : between)
++    for (gimple_stmt_iterator gsi = gsi_start_bb (bb); !gsi_end_p (gsi);)
++      {
++	gimple *stmt = gsi_stmt (gsi);
++	if (is_gimple_debug (stmt) || gimple_code (stmt) == GIMPLE_LABEL
++	    || gimple_code (stmt) == GIMPLE_PREDICT)
++	  {
++	    gsi_next (&gsi);
++	    continue;
++	  }
++	gsi_move_after (&gsi, &to);
++      }
++
++  /* Two arrays are apart if one ends where the other begins, or before.  */
++  tree cond = NULL_TREE;
++  for (auto &p : pairs)
++    {
++      const fuse_range &a = ranges[p.first], &b = ranges[p.second];
++      tree apart
++	= fold_build2 (TRUTH_OR_EXPR, boolean_type_node,
++		       fold_build2 (LE_EXPR, boolean_type_node, a.high, b.low),
++		       fold_build2 (LE_EXPR, boolean_type_node, b.high, a.low));
++      cond = (cond ? fold_build2 (TRUTH_AND_EXPR, boolean_type_node, cond,
++				  apart) : apart);
++    }
++  gimple_seq stmts = NULL;
++  cond = force_gimple_operand_1 (unshare_expr (cond), &stmts, is_gimple_val,
++				 NULL_TREE);
++  if (stmts)
++    {
++      gimple_stmt_iterator gsi = gsi_last_bb (before);
++      gsi_insert_seq_after (&gsi, stmts, GSI_NEW_STMT);
++    }
++
++  profile_probability prob
++    = profile_probability::guessed_always ().apply_scale (9, 10);
++  auto_vec<basic_block> cond_bbs;
++  auto_vec<class loop *> copies;
++  bool ok = true;
++  initialize_original_copy_tables ();
++  for (const fuse_loop &fl : chain)
++    {
++      basic_block cond_bb;
++      class loop *copy = loop_version (fl.loop, cond, &cond_bb, prob,
++				       prob.invert (), prob, prob.invert (),
++				       true);
++      if (!copy)
++	{
++	  ok = false;
++	  break;
++	}
++      cond_bbs.safe_push (cond_bb);
++      copies.safe_push (copy);
++    }
++  free_original_copy_tables ();
++  /* The copies get names of their own for what they compute.  */
++  update_ssa (TODO_update_ssa_no_phi);
++  /* They stay as they are.  */
++  for (class loop *copy : copies)
++    kept_apart.safe_push (copy->header);
++
++  /* Each loop goes straight on into the next, past the test in front of
++     that one: it is reached from the copy of the loop before it only, so
++     the arrays are not apart there.  */
++  for (unsigned k = 1; ok && k < chain.length (); ++k)
++    {
++      edge exit = single_exit (chain[k - 1].loop);
++      basic_block pre = loop_preheader_edge (chain[k].loop)->src;
++      edge into = find_edge (cond_bbs[k], pre);
++      if (!exit || !into || !single_succ_p (pre)
++	  || EDGE_COUNT (cond_bbs[k]->succs) != 2
++	  || !gimple_seq_empty_p (phi_nodes (pre)))
++	{
++	  ok = false;
++	  break;
++	}
++      gimple_stmt_iterator gsi = gsi_last_bb (cond_bbs[k]);
++      gsi_remove (&gsi, true);
++      remove_edge (into);
++      edge other = single_succ_edge (cond_bbs[k]);
++      other->flags &= ~(EDGE_TRUE_VALUE | EDGE_FALSE_VALUE);
++      other->flags |= EDGE_FALLTHRU;
++      other->probability = profile_probability::always ();
++      redirect_edge_and_branch (exit, pre);
++    }
++  if (ok)
++    {
++      /* What the test found holds in each of the loops, whichever two are
++	 fused first.  */
++      for (const fuse_loop &fl : chain)
++	for (auto &p : pairs)
++	  known_apart.safe_push ({ fl.header, ranges[p.first].base,
++				   ranges[p.second].base });
++      if (dump_file)
++	fprintf (dump_file, "loop-fuse: %u loops from loop %d on are "
++		 "versioned: %u pairs of arrays are tested for overlap at "
++		 "run time\n", chain.length (), chain[0].loop->num,
++		 pairs.length ());
++    }
++  free_dominance_info (CDI_DOMINATORS);
++  free_dominance_info (CDI_POST_DOMINATORS);
++  mark_virtual_operands_for_renaming (fun);
++  update_ssa (TODO_update_ssa_only_virtuals);
++  return ok;
++}
++
+ /* Fuses the loops of FUN that can be fused; if ONLY_GROUPS, only those
+    that "#pragma loopopt fuse_group" gave the same group.  Loops that were
+    given different groups, and a loop with a group and one without, stay
+@@ -611,19 +964,90 @@ fuse_loops (function *fun, bool only_groups)
+ 	  auto_vec<basic_block> between;
+ 	  if (only_groups && !fuse_group (loop))
+ 	    continue;
+-	  if (!analyze (loop, &first))
++	  if (kept_apart_p (loop) || !analyze (loop, &first))
+ 	    continue;
+ 	  class loop *next = next_loop (first, &between);
+-	  if (!next || next == loop)
++	  if (!next || next == loop || kept_apart_p (next))
+ 	    continue;
+ 	  if (fuse_group (loop) != fuse_group (next))
+ 	    {
+ 	      no (loop, "not in one fusion group with the next loop");
+ 	      continue;
+ 	    }
++	  auto_vec<fuse_range> ranges;
++	  auto_vec<std::pair<unsigned, unsigned> > pairs;
+ 	  if (!analyze (next, &second)
+-	      || !can_fuse (first, second, between))
++	      || !can_fuse (first, second, between, &ranges, &pairs))
+ 	    continue;
++	  if (!pairs.is_empty ())
++	    {
++	      /* Arrays have to be apart that are not known to be.  The
++		 loops get a second version each for that, and so do the
++		 loops of the same group that follow and can be fused with
++		 them: one test in front of them all.  They are fused when
++		 the function is looked at again.  */
++	      /* Begin with the first loop of the group that can be fused
++		 with its next: if that is one in front of this loop, this
++		 loop is taken when that one is looked at.  */
++	      bool has_earlier = false;
++	      for (auto prev : loops_list (fun, 0))
++		{
++		  fuse_loop earlier;
++		  auto_vec<basic_block> gap;
++		  auto_vec<fuse_range> r;
++		  auto_vec<std::pair<unsigned, unsigned> > p;
++		  if (prev != loop && !kept_apart_p (prev)
++		      && fuse_group (prev) == fuse_group (loop)
++		      && analyze (prev, &earlier)
++		      && next_loop (earlier, &gap) == loop
++		      && can_fuse (earlier, first, gap, &r, &p))
++		    {
++		      has_earlier = true;
++		      break;
++		    }
++		}
++	      if (has_earlier)
++		continue;
++
++	      auto_vec<fuse_loop> chain;
++	      auto_vec<basic_block> moved;
++	      chain.safe_push (first);
++	      chain.safe_push (second);
++	      moved.safe_splice (between);
++	      while (true)
++		{
++		  fuse_loop more;
++		  auto_vec<basic_block> gap;
++		  class loop *after = next_loop (chain.last (), &gap);
++		  if (!after || kept_apart_p (after)
++		      || fuse_group (after) != fuse_group (loop)
++		      || !analyze (after, &more)
++		      || !can_fuse (chain.last (), more, gap, &ranges, &pairs))
++		    break;
++		  /* And with the loops further in front.  */
++		  bool fits = true;
++		  for (unsigned k = 0; fits && k + 1 < chain.length (); ++k)
++		    {
++		      auto_vec<gimple *> mems;
++		      fits = (!has_live_out (chain[k].loop)
++			      && memory_statements (chain[k].loop, &mems)
++			      && can_hoist (gap, chain[k].loop, mems)
++			      && tests_between (chain[k].loop, after, &ranges,
++						&pairs));
++		    }
++		  if (!fits)
++		    break;
++		  chain.safe_push (more);
++		  moved.safe_splice (gap);
++		}
++	      bool versioned = version_for_fusion (fun, chain, moved, ranges,
++						   pairs);
++	      loops_state_set (LOOPS_NEED_FIXUP);
++	      cleanup_tree_cfg ();
++	      scev_reset ();
++	      again = versioned;
++	      break;
++	    }
+ 	  if (dump_file)
+ 	    fprintf (dump_file, "loop-fuse: loops %d and %d fused\n",
+ 		     loop->num, next->num);
+@@ -712,6 +1136,8 @@ public:
+       }
+ 
+     loop_optimizer_init (LOOPS_NORMAL | LOOPS_HAVE_RECORDED_EXITS);
++    known_apart.truncate (0);
++    kept_apart.truncate (0);
+     unsigned fused = 0;
+     if (number_of_loops (fun) > 2)
+       {
+-- 
+2.52.0
+
