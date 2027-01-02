@@ -116,7 +116,7 @@ series.** Array remapping and loop fusion were each developed on one
 program (519.lbm_r and libquantum 0.2.4) and have a few tests of their
 own. GCC's execution tests were run with `-floop-unfolding` only. All of GCC's C
 test suite (`make check-gcc`) was run on this branch on 5 January 2027
-and compared with `main`: 216,382 passes, and no failure that `main`
+and compared with `main`: 216,386 passes, and no failure that `main`
 does not have. That says the options do no harm when they are off; it
 says little about them when they are on.
 
