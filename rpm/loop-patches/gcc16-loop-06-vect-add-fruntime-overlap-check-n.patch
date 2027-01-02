@@ -1,0 +1,242 @@
+From 53c36fdaea0ee6d21564f40677bd542051bce647 Mon Sep 17 00:00:00 2001
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Date: Tue, 29 Dec 2026 06:00:51 -0500
+Subject: [PATCH] vect: Add -fruntime-overlap-check=<n>
+
+The most run-time tests for overlap that the vectorizer gives a loop was
+settable only as --param vect-max-version-for-alias-checks, 15 by default
+and six tenths of that with the cheap cost model.  A loop that needs more
+is silently left scalar: the main loop of 519.lbm_r with -fremap-arrays
+needs 19.
+
+-fruntime-overlap-check=<n> sets the limit as an ordinary option.  When
+it is used the parameter is not looked at and the limit is not lowered
+for the cheap cost model; 0 turns the tests off.  The message for a loop
+that is refused now gives the number of tests that it would need.
+
+gcc/
+	* common.opt (fruntime-overlap-check=): New.
+	* tree-vect-data-refs.cc (vect_max_alias_checks): New.
+	(vect_mark_for_runtime_alias_test): Use it.
+	(vect_prune_runtime_alias_test_list): Likewise; report the count.
+	* doc/invoke.texi: Document it.
+
+gcc/testsuite/
+	* gcc.dg/vect/runtime-overlap-check-1.c: New.
+	* gcc.dg/vect/runtime-overlap-check-2.c: New.
+	* gcc.dg/vect/runtime-overlap-check-3.c: New.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ gcc/common.opt                                |  4 +++
+ gcc/doc/invoke.texi                           | 21 ++++++++++++-
+ .../gcc.dg/vect/runtime-overlap-check-1.c     | 22 +++++++++++++
+ .../gcc.dg/vect/runtime-overlap-check-2.c     | 22 +++++++++++++
+ .../gcc.dg/vect/runtime-overlap-check-3.c     | 22 +++++++++++++
+ gcc/tree-vect-data-refs.cc                    | 31 ++++++++++++++-----
+ 6 files changed, 114 insertions(+), 8 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/vect/runtime-overlap-check-1.c
+ create mode 100644 gcc/testsuite/gcc.dg/vect/runtime-overlap-check-2.c
+ create mode 100644 gcc/testsuite/gcc.dg/vect/runtime-overlap-check-3.c
+
+diff --git a/gcc/common.opt b/gcc/common.opt
+index e4f818a7a..b2d98008f 100644
+--- a/gcc/common.opt
++++ b/gcc/common.opt
+@@ -2227,6 +2227,10 @@ fipa-struct-reorg
+ Common Ignore
+ Does nothing. Preserved for backward compatibility.
+ 
++fruntime-overlap-check=
++Common Joined RejectNegative UInteger Var(flag_runtime_overlap_check) Init(-1) Optimization
++-fruntime-overlap-check=<number>	The most tests at run time that the vectorizer makes to see that the memory accessed by a loop does not overlap.
++
+ fstore-loaded-memory
+ Common Var(flag_store_loaded_memory) Init(0) Optimization
+ Allow a loop to store back what it loaded where the program stored only under a condition.
+diff --git a/gcc/doc/invoke.texi b/gcc/doc/invoke.texi
+index 742a5091d..e7e65b342 100644
+--- a/gcc/doc/invoke.texi
++++ b/gcc/doc/invoke.texi
+@@ -624,7 +624,8 @@ Objective-C and Objective-C++ Dialects}.
+ -finline-stringops@r{[}=@var{fn}@r{]}
+ -fipa-modref  -fipa-cp  -fipa-cp-clone
+ -fipa-bit-cp  -fipa-vrp  -fipa-pta  -fipa-profile  -fipa-pure-const
+--flto-loop-fusion  -fremap-arrays  -fstore-loaded-memory
++-flto-loop-fusion  -fremap-arrays  -fruntime-overlap-check=@var{n}
++-fstore-loaded-memory
+ -fipa-reference  -fipa-reference-addressable  -fipa-reorder-for-locality
+ -fipa-sra  -fipa-stack-alignment
+ -fipa-icf  -fipa-icf-functions  -fipa-icf-variables
+@@ -14676,6 +14677,24 @@ option is not enabled by default otherwise.
+ Reduce stack alignment on call sites if possible.
+ Enabled by default.
+ 
++@opindex fruntime-overlap-check
++@item -fruntime-overlap-check=@var{n}
++Let the vectorizer make up to @var{n} tests at run time to see that the
++pieces of memory that a loop reads and writes do not overlap.  A loop that
++works through pointers can be vectorized only if they do not; where the
++compiler cannot prove it, it makes two versions of the loop and tests the
++addresses when the loop is entered.  A loop that would need more tests
++than the limit is not vectorized, and
++@option{-fopt-info-vec-missed} says how many it would need.
++
++Without this option the limit is that of
++@option{--param vect-max-version-for-alias-checks}, 15 by default, and
++six tenths of it with @option{-fvect-cost-model=cheap}.  With it, the
++limit is @var{n} for every cost model, and the parameter is not looked
++at.  @option{-fruntime-overlap-check=0} turns the tests off.  Each test is
++a few instructions executed once when the loop is entered; a higher limit
++costs code size and nothing else.
++
+ @opindex fstore-loaded-memory
+ @opindex fno-store-loaded-memory
+ @item -fstore-loaded-memory
+diff --git a/gcc/testsuite/gcc.dg/vect/runtime-overlap-check-1.c b/gcc/testsuite/gcc.dg/vect/runtime-overlap-check-1.c
+new file mode 100644
+index 000000000..1a204167c
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/vect/runtime-overlap-check-1.c
+@@ -0,0 +1,22 @@
++/* A loop through nine pointers needs more tests for overlap at run time
++   than the default allows; -fruntime-overlap-check= raises the limit.  */
++/* { dg-do compile } */
++/* { dg-require-effective-target vect_double } */
++/* { dg-additional-options "-O3 -fruntime-overlap-check=64 -fdump-tree-vect-details" } */
++
++void
++f (double *a, double *b, double *c, double *d, double *e,
++   const double *p, const double *q, const double *r, const double *s, int n)
++{
++  for (int i = 0; i < n; i++)
++    {
++      a[i] = p[i] + q[i];
++      b[i] = q[i] + r[i];
++      c[i] = r[i] + s[i];
++      d[i] = s[i] + p[i];
++      e[i] = p[i] * r[i];
++    }
++}
++
++/* { dg-final { scan-tree-dump-not "exceeds" "vect" } } */
++/* { dg-final { scan-tree-dump "vectorized 1 loops" "vect" } } */
+diff --git a/gcc/testsuite/gcc.dg/vect/runtime-overlap-check-2.c b/gcc/testsuite/gcc.dg/vect/runtime-overlap-check-2.c
+new file mode 100644
+index 000000000..a09ea76a3
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/vect/runtime-overlap-check-2.c
+@@ -0,0 +1,22 @@
++/* A loop through nine pointers needs more tests for overlap at run time
++   than the default allows; -fruntime-overlap-check= raises the limit, and without it the loop is left alone.  */
++/* { dg-do compile } */
++/* { dg-require-effective-target vect_double } */
++/* { dg-additional-options "-O3 -fdump-tree-vect-details" } */
++
++void
++f (double *a, double *b, double *c, double *d, double *e,
++   const double *p, const double *q, const double *r, const double *s, int n)
++{
++  for (int i = 0; i < n; i++)
++    {
++      a[i] = p[i] + q[i];
++      b[i] = q[i] + r[i];
++      c[i] = r[i] + s[i];
++      d[i] = s[i] + p[i];
++      e[i] = p[i] * r[i];
++    }
++}
++
++/* { dg-final { scan-tree-dump {run-time tests, [0-9]+, exceeds 15} "vect" } } */
++/* { dg-final { scan-tree-dump-not "vectorized 1 loops" "vect" } } */
+diff --git a/gcc/testsuite/gcc.dg/vect/runtime-overlap-check-3.c b/gcc/testsuite/gcc.dg/vect/runtime-overlap-check-3.c
+new file mode 100644
+index 000000000..4b7955677
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/vect/runtime-overlap-check-3.c
+@@ -0,0 +1,22 @@
++/* A loop through nine pointers needs more tests for overlap at run time
++   than the default allows; -fruntime-overlap-check= raises the limit, and 0 turns the tests off.  */
++/* { dg-do compile } */
++/* { dg-require-effective-target vect_double } */
++/* { dg-additional-options "-O3 -fruntime-overlap-check=0 -fdump-tree-vect-details" } */
++
++void
++f (double *a, double *b, double *c, double *d, double *e,
++   const double *p, const double *q, const double *r, const double *s, int n)
++{
++  for (int i = 0; i < n; i++)
++    {
++      a[i] = p[i] + q[i];
++      b[i] = q[i] + r[i];
++      c[i] = r[i] + s[i];
++      d[i] = s[i] + p[i];
++      e[i] = p[i] * r[i];
++    }
++}
++
++/* { dg-final { scan-tree-dump "will not create alias checks" "vect" } } */
++/* { dg-final { scan-tree-dump-not "vectorized 1 loops" "vect" } } */
+diff --git a/gcc/tree-vect-data-refs.cc b/gcc/tree-vect-data-refs.cc
+index bff24ddb9..159475f31 100644
+--- a/gcc/tree-vect-data-refs.cc
++++ b/gcc/tree-vect-data-refs.cc
+@@ -246,16 +246,29 @@ vect_get_smallest_scalar_type (stmt_vec_info stmt_info, tree scalar_type)
+    tested at run-time.  Return TRUE if DDR was successfully inserted.
+    Return false if versioning is not supported.  */
+ 
++/* The most run-time tests for overlap that a loop may be given:
++   -fruntime-overlap-check= if it was used, and otherwise the parameter
++   vect-max-version-for-alias-checks.  */
++
++static unsigned
++vect_max_alias_checks (void)
++{
++  if (flag_runtime_overlap_check >= 0)
++    return flag_runtime_overlap_check;
++  return param_vect_max_version_for_alias_checks;
++}
++
+ static opt_result
+ vect_mark_for_runtime_alias_test (ddr_p ddr, loop_vec_info loop_vinfo)
+ {
+   class loop *loop = LOOP_VINFO_LOOP (loop_vinfo);
+ 
+-  if ((unsigned) param_vect_max_version_for_alias_checks == 0)
++  if (vect_max_alias_checks () == 0)
+     return opt_result::failure_at (vect_location,
+ 				   "will not create alias checks, as"
++				   " -fruntime-overlap-check= or"
+ 				   " --param vect-max-version-for-alias-checks"
+-				   " == 0\n");
++				   " is 0\n");
+ 
+   opt_result res
+     = runtime_alias_check_p (ddr, loop,
+@@ -4453,14 +4466,18 @@ vect_prune_runtime_alias_test_list (loop_vec_info loop_vinfo)
+     dump_printf_loc (MSG_NOTE, vect_location,
+ 		     "improved number of alias checks from %d to %d\n",
+ 		     may_alias_ddrs.length (), count);
+-  unsigned limit = param_vect_max_version_for_alias_checks;
+-  if (loop_cost_model (LOOP_VINFO_LOOP (loop_vinfo)) == VECT_COST_MODEL_CHEAP)
+-    limit = param_vect_max_version_for_alias_checks * 6 / 10;
++  /* A number that was asked for with -fruntime-overlap-check= is taken as
++     it is; the default is lower with the cheap cost model.  */
++  unsigned limit = vect_max_alias_checks ();
++  if (flag_runtime_overlap_check < 0
++      && loop_cost_model (LOOP_VINFO_LOOP (loop_vinfo)) == VECT_COST_MODEL_CHEAP)
++    limit = limit * 6 / 10;
+   if (count > limit)
+     return opt_result::failure_at
+       (vect_location,
+-       "number of versioning for alias run-time tests exceeds %d "
+-       "(--param vect-max-version-for-alias-checks)\n", limit);
++       "number of versioning for alias run-time tests, %d, exceeds %d "
++       "(-fruntime-overlap-check=, or "
++       "--param vect-max-version-for-alias-checks)\n", count, limit);
+ 
+   return opt_result::success ();
+ }
+-- 
+2.52.0
+

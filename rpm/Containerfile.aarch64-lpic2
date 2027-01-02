@@ -1,0 +1,4 @@
+# The GCC builder with the binutils that have the large code model support.
+FROM gcc-builder:f44-aarch64
+COPY *.rpm /tmp/lpic2/
+RUN dnf -y install /tmp/lpic2/*.rpm && rm -rf /tmp/lpic2 && dnf clean all && rpm -q binutils binutils-devel

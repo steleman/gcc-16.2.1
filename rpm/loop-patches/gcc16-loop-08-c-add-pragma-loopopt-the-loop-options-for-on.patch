@@ -1,0 +1,1514 @@
+From d3ebbfae31b38cfd8fd54c8dc7070f206439e187 Mon Sep 17 00:00:00 2001
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Date: Wed, 30 Dec 2026 23:45:48 -0500
+Subject: [PATCH] c: Add #pragma loopopt, the loop options for one loop,
+ function or array
+
+The loop transformations of this series have options that act on a whole
+translation unit or a whole program.  "#pragma loopopt" says the same
+in the source, for the loop, the function or the array that it is meant
+for.  The spelling is shared with Clang, whose own items are accepted
+and ignored.
+
+  #pragma loopopt <item>...        in a function: the next loop;
+                                   outside: the next function defined
+  #pragma loopopt push <item>...   from here to the matching pop
+  #pragma loopopt pop
+
+  unfold, nounfold          -floop-unfolding
+  unconditional_stores      -fstore-loaded-memory
+  overlap_checks(N)         -fruntime-overlap-check=N
+  fuse, nofuse              which functions -flto-loop-fusion takes
+  remap, noremap            which arrays -fremap-arrays takes
+
+A loop carries what was said in a new field, loopopt, set from an
+annotation of its condition; it is copied with the loop, compared when
+identical functions are merged, and streamed for LTO.  A function
+carries attributes, which inlining hands on to the caller.  An
+allocation carries a flag of the call statement, set when the call is
+made GIMPLE from a table of the pragmas of the translation unit.
+
+Implemented for C; in C++ the pragma is reported and ignored.
+
+gcc/ChangeLog:
+
+	* tree-core.h (enum annot_expr_kind): Add annot_expr_loopopt_kind.
+	(LOOPOPT_UNFOLD, LOOPOPT_NOUNFOLD, LOOPOPT_UNCONDITIONAL_STORES)
+	(LOOPOPT_OVERLAP_CHECKS_SHIFT): New.
+	* cfgloop.h (class loop): Add loopopt.
+	* cfgloopmanip.cc (copy_loop_info): Copy it.
+	* lto-streamer-out.cc (output_cfg): Write it.
+	* lto-streamer-in.cc (input_cfg): Read it.
+	* tree-cfg.cc (replace_loop_annotate_in_block): Set it.
+	(replace_loop_annotate): Accept the new kind.
+	(print_loop_info): Print it.
+	* gimplify.cc (gimple_boolify): Handle the new kind.
+	* tree-pretty-print.cc (dump_generic_node): Likewise.
+	* gimple.h (GF_CALL_LOOPOPT_REMAP, GF_CALL_LOOPOPT_NOREMAP): New.
+	(gimple_call_loopopt_remap): New.
+	* tree.h (loopopt_note_remap_pragma): Declare.
+	* gimple.cc (loopopt_note_remap_pragma, loopopt_mark_allocation):
+	New.
+	(gimple_build_call_from_tree): Mark calls of malloc.
+	* ipa-icf-gimple.cc (func_checker::compare_loops): Compare
+	loopopt.
+	(func_checker::compare_gimple_call): Compare the allocation flags.
+	* tree-ssa-loop-unfold.cc (unfold_loops): Take the loops that ask,
+	leave those that refuse.
+	(pass_loop_unfold::gate): Run for a function with a loop that asks.
+	* tree-if-conv.cc (store_loaded_memory_p): New.
+	(ifcvt_memrefs_wont_trap): Use it.
+	* tree-vect-data-refs.cc (vect_max_alias_checks): Take the loop's
+	own limit first.
+	(vect_prune_runtime_alias_test_list): Do not lower it.
+	* tree-loop-fuse.cc (pass_loop_fuse::execute): Select functions by
+	their attributes.
+	* ipa-inline-transform.cc (inline_call): Hand the attributes on.
+	* ipa-remap-arrays.cc (remapper::run): Select arrays by the flags
+	of their allocations.
+	(ipa_remap_arrays): Adjust.
+	* doc/extend.texi (Loop-Specific Pragmas): Document the pragma.
+
+gcc/c-family/ChangeLog:
+
+	* c-pragma.cc (handle_pragma_loopopt, c_loopopt_take_loop)
+	(c_loopopt_annotate, c_loopopt_start_function)
+	(c_loopopt_finish_function): New.
+	(init_pragma): Register the pragma.
+	* c-pragma.h: Declare them.
+
+gcc/c/ChangeLog:
+
+	* c-parser.cc (c_parser_while_statement, c_parser_do_statement)
+	(c_parser_for_statement): Annotate the condition.
+	* c-decl.cc (start_function, finish_function): Tell the pragma.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.dg/pragma-loopopt-1.c: New.
+	* gcc.dg/tree-ssa/loopopt-unfold-1.c: New.
+	* gcc.dg/tree-ssa/loopopt-unfold-2.c: New.
+	* gcc.dg/vect/loopopt-overlap-1.c: New.
+	* gcc.dg/vect/loopopt-stores-1.c: New.
+	* gcc.dg/ipa/remap-arrays-4.c: New.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ gcc/c-family/c-pragma.cc                      | 309 ++++++++++++++++++
+ gcc/c-family/c-pragma.h                       |   6 +
+ gcc/c/c-decl.cc                               |   3 +
+ gcc/c/c-parser.cc                             |   6 +
+ gcc/cfgloop.h                                 |   3 +
+ gcc/cfgloopmanip.cc                           |   1 +
+ gcc/doc/extend.texi                           |  58 ++++
+ gcc/gimple.cc                                 |  60 ++++
+ gcc/gimple.h                                  |  13 +
+ gcc/gimplify.cc                               |   1 +
+ gcc/ipa-icf-gimple.cc                         |   5 +-
+ gcc/ipa-inline-transform.cc                   |  11 +
+ gcc/ipa-remap-arrays.cc                       |  27 +-
+ gcc/lto-streamer-in.cc                        |   1 +
+ gcc/lto-streamer-out.cc                       |   1 +
+ gcc/testsuite/gcc.dg/ipa/remap-arrays-4.c     |  62 ++++
+ gcc/testsuite/gcc.dg/pragma-loopopt-1.c       |  41 +++
+ .../gcc.dg/tree-ssa/loopopt-unfold-1.c        |  76 +++++
+ .../gcc.dg/tree-ssa/loopopt-unfold-2.c        |  33 ++
+ gcc/testsuite/gcc.dg/vect/loopopt-overlap-1.c |  49 +++
+ gcc/testsuite/gcc.dg/vect/loopopt-stores-1.c  |  58 ++++
+ gcc/tree-cfg.cc                               |   7 +
+ gcc/tree-core.h                               |   9 +
+ gcc/tree-if-conv.cc                           |  21 +-
+ gcc/tree-loop-fuse.cc                         |  21 ++
+ gcc/tree-pretty-print.cc                      |   4 +
+ gcc/tree-ssa-loop-unfold.cc                   |  17 +-
+ gcc/tree-vect-data-refs.cc                    |  13 +-
+ gcc/tree.h                                    |   6 +
+ 29 files changed, 912 insertions(+), 10 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/ipa/remap-arrays-4.c
+ create mode 100644 gcc/testsuite/gcc.dg/pragma-loopopt-1.c
+ create mode 100644 gcc/testsuite/gcc.dg/tree-ssa/loopopt-unfold-1.c
+ create mode 100644 gcc/testsuite/gcc.dg/tree-ssa/loopopt-unfold-2.c
+ create mode 100644 gcc/testsuite/gcc.dg/vect/loopopt-overlap-1.c
+ create mode 100644 gcc/testsuite/gcc.dg/vect/loopopt-stores-1.c
+
+diff --git a/gcc/c-family/c-pragma.cc b/gcc/c-family/c-pragma.cc
+index 4903dcaa0..9ce0f5344 100644
+--- a/gcc/c-family/c-pragma.cc
++++ b/gcc/c-family/c-pragma.cc
+@@ -53,6 +53,7 @@ struct GTY(()) align_stack {
+ static GTY(()) struct align_stack * alignment_stack;
+ 
+ static void handle_pragma_pack (cpp_reader *);
++static void handle_pragma_loopopt (cpp_reader *);
+ 
+ /* If we have a "global" #pragma pack(<n>) in effect when the first
+    #pragma pack(push,<n>) is encountered, this stores the value of
+@@ -1113,6 +1114,312 @@ handle_pragma_target(cpp_reader *)
+     }
+ }
+ 
++/* "#pragma loopopt" turns the loop transformations that have options of
++   their own on or off for one loop, for the loops of one function, or for
++   a region of a file:
++
++     #pragma loopopt <item>...       inside a function: the next loop
++				     outside: the next function definition
++     #pragma loopopt push <item>...  from here to the matching pop
++     #pragma loopopt pop
++
++   The items:
++
++     unfold, nounfold			-floop-unfolding
++     unconditional_stores		-fstore-loaded-memory
++     overlap_checks(N)			-fruntime-overlap-check=N
++     fuse, nofuse			-flto-loop-fusion
++     remap, noremap			-fremap-arrays
++
++   "fuse" and "nofuse" are about a function.  "remap" and "noremap" are
++   about an array: inside a function they are for the next allocation
++   (a call of malloc), outside for those of the next function definition.
++
++   The spelling is shared with Clang, so that a source file needs no
++   #ifdef, and Clang's items are accepted and do nothing here:
++   unroll_remainder(loop|chain|binary|table), unroll_min_trip(N), split,
++   nosplit.
++
++   It is implemented for C.  */
++
++struct loopopt_info
++{
++  /* LOOPOPT_* of tree-core.h.  */
++  unsigned loop;
++  /* 0: nothing said; 1: fuse or remap; 2: nofuse or noremap.  */
++  unsigned char fuse;
++  unsigned char remap;
++};
++
++static vec<loopopt_info> loopopt_regions;
++static loopopt_info loopopt_next_loop, loopopt_next_function;
++static loopopt_info loopopt_cur_function;
++static location_t loopopt_next_loop_loc;
++
++/* What FROM says comes on top of what TO says.  */
++
++static void
++loopopt_add (loopopt_info *to, const loopopt_info &from)
++{
++  const unsigned low = (1u << LOOPOPT_OVERLAP_CHECKS_SHIFT) - 1;
++  if (from.loop & (LOOPOPT_UNFOLD | LOOPOPT_NOUNFOLD))
++    to->loop &= ~(LOOPOPT_UNFOLD | LOOPOPT_NOUNFOLD);
++  if (from.loop & ~low)
++    to->loop &= low;
++  to->loop |= from.loop;
++  if (from.fuse)
++    to->fuse = from.fuse;
++  if (from.remap)
++    to->remap = from.remap;
++}
++
++static bool
++loopopt_any (const loopopt_info &info)
++{
++  return info.loop || info.fuse || info.remap;
++}
++
++static void
++handle_pragma_loopopt (cpp_reader *)
++{
++  location_t loc = input_location;
++  if (c_dialect_cxx ())
++    {
++      warning_at (loc, OPT_Wpragmas,
++		  "%<#pragma loopopt%> is implemented for C only; ignored");
++      return;
++    }
++
++  tree x;
++  enum cpp_ttype t = pragma_lex (&x);
++  /* 0: the next loop or function; 1: push; 2: pop.  */
++  int kind = 0;
++  if (t == CPP_NAME)
++    {
++      if (!strcmp (IDENTIFIER_POINTER (x), "push"))
++	kind = 1;
++      else if (!strcmp (IDENTIFIER_POINTER (x), "pop"))
++	kind = 2;
++      if (kind)
++	t = pragma_lex (&x);
++    }
++
++  loopopt_info info = { 0, 0, 0 };
++  bool any = false;
++  while (t != CPP_EOF)
++    {
++      if (t != CPP_NAME || kind == 2)
++	{
++	  if (kind == 2)
++	    warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
++			"expected nothing after %<pop%>; ignored");
++	  else
++	    warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
++			"expected an item; ignored");
++	  return;
++	}
++      const char *name = IDENTIFIER_POINTER (x);
++      t = pragma_lex (&x);
++      tree arg = NULL_TREE;
++      enum cpp_ttype arg_type = CPP_EOF;
++      if (t == CPP_OPEN_PAREN)
++	{
++	  arg_type = pragma_lex (&arg);
++	  if ((arg_type != CPP_NAME && arg_type != CPP_NUMBER)
++	      || pragma_lex (&x) != CPP_CLOSE_PAREN)
++	    {
++	      warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
++			  "expected an argument in parentheses; ignored");
++	      return;
++	    }
++	  t = pragma_lex (&x);
++	}
++      bool number = (arg_type == CPP_NUMBER
++		     && TREE_CODE (arg) == INTEGER_CST
++		     && tree_fits_uhwi_p (arg)
++		     && tree_to_uhwi (arg) < (1u << 20));
++
++      if (!strcmp (name, "overlap_checks"))
++	{
++	  if (!number)
++	    {
++	      warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
++			  "expected %<overlap_checks(N)%> with N a number; "
++			  "ignored");
++	      return;
++	    }
++	  info.loop |= ((unsigned) tree_to_uhwi (arg) + 1)
++		       << LOOPOPT_OVERLAP_CHECKS_SHIFT;
++	}
++      else if (!strcmp (name, "unroll_remainder"))
++	{
++	  /* Clang's.  */
++	  const char *layout = arg_type == CPP_NAME
++			       ? IDENTIFIER_POINTER (arg) : "";
++	  if (strcmp (layout, "loop") && strcmp (layout, "chain")
++	      && strcmp (layout, "binary") && strcmp (layout, "table"))
++	    {
++	      warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
++			  "expected "
++			  "%<unroll_remainder(loop|chain|binary|table)%>; "
++			  "ignored");
++	      return;
++	    }
++	}
++      else if (!strcmp (name, "unroll_min_trip"))
++	{
++	  /* Clang's.  */
++	  if (!number || tree_to_uhwi (arg) == 0)
++	    {
++	      warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
++			  "expected %<unroll_min_trip(N)%> with N a positive "
++			  "number; ignored");
++	      return;
++	    }
++	}
++      else if (arg_type != CPP_EOF)
++	{
++	  warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
++		      "%qs takes no argument; ignored", name);
++	  return;
++	}
++      else if (!strcmp (name, "unfold"))
++	info.loop |= LOOPOPT_UNFOLD;
++      else if (!strcmp (name, "nounfold"))
++	info.loop |= LOOPOPT_NOUNFOLD;
++      else if (!strcmp (name, "unconditional_stores"))
++	info.loop |= LOOPOPT_UNCONDITIONAL_STORES;
++      else if (!strcmp (name, "fuse"))
++	info.fuse = 1;
++      else if (!strcmp (name, "nofuse"))
++	info.fuse = 2;
++      else if (!strcmp (name, "remap") || !strcmp (name, "noremap"))
++	{
++	  if (kind == 1)
++	    {
++	      warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
++			  "%<remap%> and %<noremap%> cannot be given with "
++			  "%<push%>; ignored");
++	      return;
++	    }
++	  info.remap = name[0] == 'r' ? 1 : 2;
++	}
++      else if (!strcmp (name, "split") || !strcmp (name, "nosplit"))
++	/* Clang's.  */
++	;
++      else
++	{
++	  warning_at (loc, OPT_Wpragmas,
++		      "unknown item %qs in %<#pragma loopopt%>; ignored", name);
++	  return;
++	}
++      any = true;
++    }
++  if (kind != 2 && !any)
++    {
++      warning_at (loc, OPT_Wpragmas,
++		  "malformed %<#pragma loopopt%>: expected an item; ignored");
++      return;
++    }
++
++  if (kind == 2)
++    {
++      if (loopopt_regions.is_empty ())
++	warning_at (loc, OPT_Wpragmas, "%<#pragma loopopt pop%> without a "
++		    "matching %<push%>; ignored");
++      else
++	loopopt_regions.pop ();
++    }
++  else if (kind == 1)
++    {
++      loopopt_info region = { 0, 0, 0 };
++      if (!loopopt_regions.is_empty ())
++	region = loopopt_regions.last ();
++      loopopt_add (&region, info);
++      loopopt_regions.safe_push (region);
++    }
++  else if (current_function_decl)
++    {
++      /* The next loop; for an array, the next allocation.  */
++      if (info.remap)
++	loopopt_note_remap_pragma (loc, info.remap, current_function_decl,
++				   false);
++      info.remap = 0;
++      if (loopopt_any (loopopt_next_loop))
++	warning_at (loopopt_next_loop_loc, OPT_Wpragmas, "%<#pragma loopopt%> "
++		    "is not followed by a loop in this function; ignored");
++      loopopt_next_loop = info;
++      loopopt_next_loop_loc = loc;
++    }
++  else
++    loopopt_add (&loopopt_next_function, info);
++}
++
++/* A loop statement begins: what "#pragma loopopt" says about it.  */
++
++unsigned
++c_loopopt_take_loop (void)
++{
++  loopopt_info info = { 0, 0, 0 };
++  if (!loopopt_regions.is_empty ())
++    info = loopopt_regions.last ();
++  loopopt_add (&info, loopopt_cur_function);
++  loopopt_add (&info, loopopt_next_loop);
++  loopopt_next_loop = { 0, 0, 0 };
++  return info.loop;
++}
++
++/* COND is the condition of a loop that was given LOOPOPT.  */
++
++tree
++c_loopopt_annotate (tree cond, unsigned loopopt)
++{
++  if (loopopt && cond && cond != error_mark_node)
++    cond = build3 (ANNOTATE_EXPR, TREE_TYPE (cond), cond,
++		   build_int_cst (integer_type_node, annot_expr_loopopt_kind),
++		   build_int_cst (integer_type_node, loopopt));
++  return cond;
++}
++
++/* The definition of FNDECL begins.  */
++
++void
++c_loopopt_start_function (tree fndecl)
++{
++  loopopt_cur_function = { 0, 0, 0 };
++  if (!loopopt_regions.is_empty ())
++    loopopt_cur_function = loopopt_regions.last ();
++  loopopt_add (&loopopt_cur_function, loopopt_next_function);
++  loopopt_next_function = { 0, 0, 0 };
++
++  const char *attr = NULL;
++  if (loopopt_cur_function.fuse)
++    {
++      attr = loopopt_cur_function.fuse == 1 ? "loopopt fuse" : "loopopt nofuse";
++      DECL_ATTRIBUTES (fndecl)
++	= tree_cons (get_identifier (attr), NULL_TREE, DECL_ATTRIBUTES (fndecl));
++    }
++  if (loopopt_cur_function.loop & LOOPOPT_UNCONDITIONAL_STORES)
++    DECL_ATTRIBUTES (fndecl)
++      = tree_cons (get_identifier ("loopopt unconditional stores"), NULL_TREE,
++		   DECL_ATTRIBUTES (fndecl));
++  if (loopopt_cur_function.remap)
++    loopopt_note_remap_pragma (UNKNOWN_LOCATION, loopopt_cur_function.remap,
++			       fndecl, true);
++}
++
++/* The definition of a function ends.  */
++
++void
++c_loopopt_finish_function (void)
++{
++  if (loopopt_any (loopopt_next_loop))
++    warning_at (loopopt_next_loop_loc, OPT_Wpragmas, "%<#pragma loopopt%> is "
++		"not followed by a loop in this function; ignored");
++  loopopt_next_loop = { 0, 0, 0 };
++  loopopt_cur_function = { 0, 0, 0 };
++}
++
+ /* Handle #pragma GCC optimize to set optimization options.  */
+ static void
+ handle_pragma_optimize (cpp_reader *)
+@@ -1829,6 +2136,8 @@ init_pragma (void)
+     cpp_register_deferred_pragma (parse_in, "GCC", "novector", PRAGMA_NOVECTOR,
+ 				  false, false);
+ 
++  c_register_pragma_with_expansion (0, "loopopt", handle_pragma_loopopt);
++
+ #ifdef HANDLE_PRAGMA_PACK_WITH_EXPANSION
+   c_register_pragma_with_expansion (0, "pack", handle_pragma_pack);
+ #else
+diff --git a/gcc/c-family/c-pragma.h b/gcc/c-family/c-pragma.h
+index ff299f4e1..948e35920 100644
+--- a/gcc/c-family/c-pragma.h
++++ b/gcc/c-family/c-pragma.h
+@@ -228,6 +228,12 @@ extern bool pop_visibility (int);
+ 
+ extern void init_pragma (void);
+ 
++/* "#pragma loopopt": see the comment in c-pragma.cc.  */
++extern unsigned c_loopopt_take_loop (void);
++extern tree c_loopopt_annotate (tree, unsigned);
++extern void c_loopopt_start_function (tree);
++extern void c_loopopt_finish_function (void);
++
+ /* Front-end wrappers for pragma registration.  */
+ typedef void (*pragma_handler_1arg)(struct cpp_reader *);
+ /* A second pragma handler, which adds a void * argument allowing to pass extra
+diff --git a/gcc/c/c-decl.cc b/gcc/c/c-decl.cc
+index 2929db0e7..3f54c229e 100644
+--- a/gcc/c/c-decl.cc
++++ b/gcc/c/c-decl.cc
+@@ -11022,6 +11022,7 @@ start_function (struct c_declspecs *declspecs, struct c_declarator *declarator,
+      use the old decl.  */
+ 
+   current_function_decl = pushdecl (decl1);
++  c_loopopt_start_function (current_function_decl);
+ 
+   if (tree access = build_attr_access_from_parms (parms, false))
+     decl_attributes (&current_function_decl, access, ATTR_FLAG_INTERNAL,
+@@ -11559,6 +11560,8 @@ finish_function (location_t end_loc)
+ {
+   tree fndecl = current_function_decl;
+ 
++  c_loopopt_finish_function ();
++
+   if (c_dialect_objc ())
+     objc_finish_function ();
+ 
+diff --git a/gcc/c/c-parser.cc b/gcc/c/c-parser.cc
+index 4cf2d8851..5d022ed4d 100644
+--- a/gcc/c/c-parser.cc
++++ b/gcc/c/c-parser.cc
+@@ -9003,6 +9003,7 @@ c_parser_while_statement (c_parser *parser, bool ivdep, unsigned short unroll,
+   tree block, cond, body;
+   unsigned char save_in_statement;
+   location_t loc;
++  unsigned loopopt = c_loopopt_take_loop ();
+   gcc_assert (c_parser_next_token_is_keyword (parser, RID_WHILE));
+   token_indent_info while_tinfo
+     = get_token_indent_info (c_parser_peek_token (parser));
+@@ -9020,6 +9021,7 @@ c_parser_while_statement (c_parser *parser, bool ivdep, unsigned short unroll,
+   block = c_begin_compound_stmt (flag_isoc99);
+   loc = c_parser_peek_token (parser)->location;
+   cond = c_parser_paren_condition (parser);
++  cond = c_loopopt_annotate (cond, loopopt);
+   if (ivdep && cond != error_mark_node)
+     cond = build3 (ANNOTATE_EXPR, TREE_TYPE (cond), cond,
+ 		   build_int_cst (integer_type_node,
+@@ -9084,6 +9086,7 @@ c_parser_do_statement (c_parser *parser, bool ivdep, unsigned short unroll,
+   tree block, cond, body;
+   unsigned char save_in_statement;
+   location_t loc;
++  unsigned loopopt = c_loopopt_take_loop ();
+   gcc_assert (c_parser_next_token_is_keyword (parser, RID_DO));
+   tree loop_name;
+   int num_names = c_get_loop_names (before_labels, false, &loop_name);
+@@ -9119,6 +9122,7 @@ c_parser_do_statement (c_parser *parser, bool ivdep, unsigned short unroll,
+       c_release_loop_names (num_names);
+     }
+   cond = c_parser_paren_condition (parser);
++  cond = c_loopopt_annotate (cond, loopopt);
+   if (ivdep && cond != error_mark_node)
+     cond = build3 (ANNOTATE_EXPR, TREE_TYPE (cond), cond,
+ 		   build_int_cst (integer_type_node,
+@@ -9217,6 +9221,7 @@ c_parser_for_statement (c_parser *parser, bool ivdep, unsigned short unroll,
+   location_t loc = c_parser_peek_token (parser)->location;
+   location_t for_loc = loc;
+   bool is_foreach_statement = false;
++  unsigned loopopt = c_loopopt_take_loop ();
+   gcc_assert (c_parser_next_token_is_keyword (parser, RID_FOR));
+   token_indent_info for_tinfo
+     = get_token_indent_info (c_parser_peek_token (parser));
+@@ -9361,6 +9366,7 @@ c_parser_for_statement (c_parser *parser, bool ivdep, unsigned short unroll,
+ 	      c_parser_skip_until_found (parser, CPP_SEMICOLON,
+ 					 "expected %<;%>");
+ 	    }
++	  cond = c_loopopt_annotate (cond, loopopt);
+ 	  if (ivdep && cond != error_mark_node)
+ 	    cond = build3 (ANNOTATE_EXPR, TREE_TYPE (cond), cond,
+ 			   build_int_cst (integer_type_node,
+diff --git a/gcc/cfgloop.h b/gcc/cfgloop.h
+index de8d97c61..0654daf4b 100644
+--- a/gcc/cfgloop.h
++++ b/gcc/cfgloop.h
+@@ -239,6 +239,9 @@ public:
+      Other values means unroll with the given unrolling factor.  */
+   unsigned short unroll;
+ 
++  /* What "#pragma loopopt" says about the loop: LOOPOPT_* in tree-core.h.  */
++  unsigned loopopt;
++
+   /* If this loop was inlined the main clique of the callee which does
+      not need remapping when copying the loop body.  */
+   unsigned short owned_clique;
+diff --git a/gcc/cfgloopmanip.cc b/gcc/cfgloopmanip.cc
+index 72f7c1896..1f2b0798a 100644
+--- a/gcc/cfgloopmanip.cc
++++ b/gcc/cfgloopmanip.cc
+@@ -1120,6 +1120,7 @@ copy_loop_info (class loop *loop, class loop *target)
+   target->in_oacc_kernels_region = loop->in_oacc_kernels_region;
+   target->finite_p = loop->finite_p;
+   target->unroll = loop->unroll;
++  target->loopopt = loop->loopopt;
+   target->owned_clique = loop->owned_clique;
+ }
+ 
+diff --git a/gcc/doc/extend.texi b/gcc/doc/extend.texi
+index 5b25bfde4..2e709459d 100644
+--- a/gcc/doc/extend.texi
++++ b/gcc/doc/extend.texi
+@@ -10778,6 +10778,64 @@ loop is unrolled or not will be determined by target costing.  The resulting
+ vectorized loop may still be unrolled more in later passes depending on the
+ target costing.
+ 
++
++@cindex pragma loopopt
++@item #pragma loopopt @var{item}@dots{}
++@itemx #pragma loopopt push @var{item}@dots{}
++@itemx #pragma loopopt pop
++
++This pragma turns loop transformations that have options of their own on
++or off for one loop, for the loops of one function, or for a region of a
++file.  Inside a function the first form applies to the @code{for},
++@code{while} or @code{do} loop that follows; outside a function it applies
++to the next function that is defined and to every loop in it.  The second
++and third forms mark a region; regions nest.  The pragma is implemented
++for C.
++
++The items are:
++
++@table @code
++@item unfold
++@itemx nounfold
++Peel the first iterations of the loop as @option{-floop-unfolding} does,
++or do not.
++@item unconditional_stores
++For the loop, or for the loops of the function, what
++@option{-fstore-loaded-memory} says for the whole translation unit.  The
++caution given for that option applies.
++@item overlap_checks(@var{n})
++The number of run-time tests for overlap that the vectorizer may give the
++loop, as @option{-fruntime-overlap-check=@var{n}}.
++@item fuse
++@itemx nofuse
++For a function: with @option{-flto-loop-fusion}, a function with
++@code{nofuse} keeps its loops apart, and if some function of the program
++has @code{fuse}, only the functions that have it are taken.
++@item remap
++@itemx noremap
++For an array: inside a function the pragma applies to the next call of
++@code{malloc}, outside to those of the next function.  With
++@option{-fremap-arrays}, an array with @code{noremap} on one of its
++allocations is left as it is, and if some allocation of the program has
++@code{remap}, only the arrays that have it are laid out again.  These two
++items cannot be given with @code{push}.
++@end table
++
++The spelling is shared with Clang, and the items that only Clang acts on
++are accepted and ignored: @code{unroll_remainder(@var{layout})},
++@code{unroll_min_trip(@var{n})}, @code{split} and @code{nosplit}.  A
++pragma that is not understood is ignored with a warning
++(@option{-Wpragmas}).
++
++@smallexample
++void scale (double *x, int n)
++@{
++#pragma loopopt unfold overlap_checks(32)
++  for (int i = 0; i < n; i++)
++    x[i] *= 2.0;
++@}
++@end smallexample
++
+ @end table
+ 
+ @node Thread-Local
+diff --git a/gcc/gimple.cc b/gcc/gimple.cc
+index 648400aa4..653e9029f 100644
+--- a/gcc/gimple.cc
++++ b/gcc/gimple.cc
+@@ -377,6 +377,62 @@ gimple_build_call_internal_vec (enum internal_fn fn, const vec<tree> &args)
+ }
+ 
+ 
++/* The "#pragma loopopt remap" and "noremap" of the translation unit, in
++   the order of the source.  Functions are made GIMPLE at its end, so they
++   are kept until then.  */
++
++struct loopopt_remap_pragma
++{
++  location_t loc;
++  tree fndecl;
++  int kind;
++  bool whole_function;
++  bool used;
++};
++
++static vec<loopopt_remap_pragma> loopopt_remap_pragmas;
++
++void
++loopopt_note_remap_pragma (location_t loc, int kind, tree fndecl,
++			   bool whole_function)
++{
++  loopopt_remap_pragma p = { loc, fndecl, kind, whole_function, false };
++  loopopt_remap_pragmas.safe_push (p);
++}
++
++/* CALL, at LOC, allocates memory.  Give it what the nearest pragma in front
++   of it in its function says, if no allocation has taken that yet, and
++   otherwise what was said for the whole function.  */
++
++static void
++loopopt_mark_allocation (gcall *call, location_t loc)
++{
++  loopopt_remap_pragma *next = NULL, *whole = NULL;
++  for (loopopt_remap_pragma &p : loopopt_remap_pragmas)
++    {
++      if (p.fndecl != current_function_decl)
++	continue;
++      if (p.whole_function)
++	whole = &p;
++      else if (!p.used
++	       && loc != UNKNOWN_LOCATION
++	       && linemap_location_before_p (line_table, p.loc, loc))
++	next = &p;
++    }
++  int kind = 0;
++  if (next)
++    {
++      next->used = true;
++      kind = next->kind;
++    }
++  else if (whole)
++    kind = whole->kind;
++  if (kind == 1)
++    call->subcode |= GF_CALL_LOOPOPT_REMAP;
++  else if (kind == 2)
++    call->subcode |= GF_CALL_LOOPOPT_NOREMAP;
++}
++
+ /* Build a GIMPLE_CALL statement from CALL_EXPR T.  Note that T is
+    assumed to be in GIMPLE form already.  Minimal checking is done of
+    this fact.  */
+@@ -429,6 +485,10 @@ gimple_build_call_from_tree (tree t, tree fnptrtype)
+ 				    & ECF_XTHROW);
+   gimple_call_set_by_descriptor (call, CALL_EXPR_BY_DESCRIPTOR (t));
+   copy_warning (call, t);
++  if (!loopopt_remap_pragmas.is_empty ()
++      && fndecl
++      && fndecl_built_in_p (fndecl, BUILT_IN_MALLOC))
++    loopopt_mark_allocation (call, EXPR_LOCATION (t));
+ 
+   if (fnptrtype)
+     {
+diff --git a/gcc/gimple.h b/gcc/gimple.h
+index 2484a33f4..1ec1f6f34 100644
+--- a/gcc/gimple.h
++++ b/gcc/gimple.h
+@@ -142,6 +142,9 @@ enum gf_mask {
+     GF_CALL_ALLOCA_FOR_VAR	= 1 << 5,
+     GF_CALL_INTERNAL		= 1 << 6,
+     GF_CALL_CTRL_ALTERING       = 1 << 7,
++    /* "#pragma loopopt remap" and "noremap" on an allocation.  */
++    GF_CALL_LOOPOPT_REMAP	= 1 << 8,
++    GF_CALL_LOOPOPT_NOREMAP	= 1 << 14,
+     GF_CALL_MUST_TAIL_CALL	= 1 << 9,
+     GF_CALL_BY_DESCRIPTOR	= 1 << 10,
+     GF_CALL_NOCF_CHECK		= 1 << 11,
+@@ -3080,6 +3083,16 @@ gimple_call_nocf_check_p (const gcall *gs)
+   return (gs->subcode & GF_CALL_NOCF_CHECK) != 0;
+ }
+ 
++/* What "#pragma loopopt" says of the allocation S: 1 for "remap", 2 for
++   "noremap", 0 for nothing.  */
++
++inline int
++gimple_call_loopopt_remap (const gcall *s)
++{
++  return ((s->subcode & GF_CALL_LOOPOPT_NOREMAP) ? 2
++	  : (s->subcode & GF_CALL_LOOPOPT_REMAP) ? 1 : 0);
++}
++
+ /* Mark statement GS as nocf_check call.  */
+ 
+ inline void
+diff --git a/gcc/gimplify.cc b/gcc/gimplify.cc
+index 6dd991d3b..2b3d01e80 100644
+--- a/gcc/gimplify.cc
++++ b/gcc/gimplify.cc
+@@ -5457,6 +5457,7 @@ gimple_boolify (tree expr)
+ 	case annot_expr_vector_kind:
+ 	case annot_expr_parallel_kind:
+ 	case annot_expr_maybe_infinite_kind:
++	case annot_expr_loopopt_kind:
+ 	  TREE_OPERAND (expr, 0) = gimple_boolify (TREE_OPERAND (expr, 0));
+ 	  if (TREE_CODE (type) != BOOLEAN_TYPE)
+ 	    TREE_TYPE (expr) = boolean_type_node;
+diff --git a/gcc/ipa-icf-gimple.cc b/gcc/ipa-icf-gimple.cc
+index 4a95ae0bb..59dccfa41 100644
+--- a/gcc/ipa-icf-gimple.cc
++++ b/gcc/ipa-icf-gimple.cc
+@@ -543,6 +543,8 @@ func_checker::compare_loops (basic_block bb1, basic_block bb2)
+     return return_false_with_msg ("finite_p");
+   if (l1->unroll != l2->unroll)
+     return return_false_with_msg ("unroll");
++  if (l1->loopopt != l2->loopopt)
++    return return_false_with_msg ("loopopt");
+   if (!compare_variable_decl (l1->simduid, l2->simduid))
+     return return_false_with_msg ("simduid");
+   if ((l1->any_upper_bound != l2->any_upper_bound)
+@@ -709,7 +711,8 @@ func_checker::compare_gimple_call (gcall *s1, gcall *s2)
+       || gimple_call_from_new_or_delete (s1) != gimple_call_from_new_or_delete (s2)
+       || gimple_call_va_arg_pack_p (s1) != gimple_call_va_arg_pack_p (s2)
+       || gimple_call_alloca_for_var_p (s1) != gimple_call_alloca_for_var_p (s2)
+-      || gimple_call_must_tail_p (s1) != gimple_call_must_tail_p (s2))
++      || gimple_call_must_tail_p (s1) != gimple_call_must_tail_p (s2)
++      || gimple_call_loopopt_remap (s1) != gimple_call_loopopt_remap (s2))
+     return false;
+ 
+   unsigned check_arg_types_from = 0;
+diff --git a/gcc/ipa-inline-transform.cc b/gcc/ipa-inline-transform.cc
+index c4df9d914..c7f6f87b9 100644
+--- a/gcc/ipa-inline-transform.cc
++++ b/gcc/ipa-inline-transform.cc
+@@ -55,6 +55,8 @@ along with GCC; see the file COPYING3.  If not see
+ #include "ipa-modref.h"
+ #include "symtab-thunks.h"
+ #include "symtab-clones.h"
++#include "stringpool.h"
++#include "attribs.h"
+ 
+ int ncalls_inlined;
+ int nfunctions_inlined;
+@@ -350,6 +352,15 @@ inline_call (struct cgraph_edge *e, bool update_original,
+   to = e->caller;
+   if (to->inlined_to)
+     to = to->inlined_to;
++  /* What "#pragma loopopt" says of the loops of a function goes with them
++     into the function that they are inlined into.  */
++  for (const char *name : { "loopopt fuse", "loopopt nofuse",
++			    "loopopt unconditional stores" })
++    if (lookup_attribute (name, DECL_ATTRIBUTES (callee->decl))
++	&& !lookup_attribute (name, DECL_ATTRIBUTES (to->decl)))
++      DECL_ATTRIBUTES (to->decl)
++	= tree_cons (get_identifier (name), NULL_TREE,
++		     DECL_ATTRIBUTES (to->decl));
+ 
+   /* In case callee has AFDO profile but caller has GLOBAL0 we need
+      to re-scale it so it can have non-zero AFDO profile.  */
+diff --git a/gcc/ipa-remap-arrays.cc b/gcc/ipa-remap-arrays.cc
+index b4ecd81c7..6ad6a19d5 100644
+--- a/gcc/ipa-remap-arrays.cc
++++ b/gcc/ipa-remap-arrays.cc
+@@ -131,7 +131,7 @@ struct site
+ class remapper
+ {
+ public:
+-  bool run (cgraph_node *node, gcall *seed);
++  bool run (cgraph_node *node, gcall *seed, bool only_marked);
+   hash_set<gimple *> seeds;
+ 
+ private:
+@@ -1392,10 +1392,27 @@ remapper::rewrite ()
+ }
+ 
+ bool
+-remapper::run (cgraph_node *node, gcall *seed)
++remapper::run (cgraph_node *node, gcall *seed, bool only_marked)
+ {
+   if (!add_seed (node, seed) || !close () || !plan ())
+     return false;
++  /* "#pragma loopopt noremap" on one of the allocations of the array keeps
++     it as it is, and where some array of the program has "remap", only
++     those that have it are taken.  */
++  bool remap = false, noremap = false;
++  for (gimple *s : seeds)
++    if (gcall *call = dyn_cast <gcall *> (s))
++      {
++	remap |= gimple_call_loopopt_remap (call) == 1;
++	noremap |= gimple_call_loopopt_remap (call) == 2;
++      }
++  if (noremap || (only_marked && !remap))
++    {
++      if (dump_file)
++	fprintf (dump_file, "remap-arrays: left as it is by "
++		 "\"#pragma loopopt\"\n");
++      return false;
++    }
+   if (dump_file)
+     fprintf (dump_file, "remap-arrays: %u allocation(s) of "
+ 	     HOST_WIDE_INT_PRINT_DEC " bytes: " HOST_WIDE_INT_PRINT_DEC
+@@ -1430,13 +1447,17 @@ ipa_remap_arrays ()
+ 				  (node, as_a <gcall *> (gsi_stmt (gsi))));
+     }
+ 
++  bool only_marked = false;
++  for (auto &c : candidates)
++    only_marked |= gimple_call_loopopt_remap (c.second) == 1;
++
+   hash_set<gimple *> done;
+   for (auto &c : candidates)
+     {
+       if (done.contains (c.second))
+ 	continue;
+       remapper r;
+-      r.run (c.first, c.second);
++      r.run (c.first, c.second, only_marked);
+       for (gimple *s : r.seeds)
+ 	done.add (s);
+       done.add (c.second);
+diff --git a/gcc/lto-streamer-in.cc b/gcc/lto-streamer-in.cc
+index 9659d4aa5..90f8af04f 100644
+--- a/gcc/lto-streamer-in.cc
++++ b/gcc/lto-streamer-in.cc
+@@ -1136,6 +1136,7 @@ input_cfg (class lto_input_block *ib, class data_in *data_in,
+       /* Read OMP SIMD related info.  */
+       loop->safelen = streamer_read_hwi (ib);
+       loop->unroll = streamer_read_hwi (ib);
++      loop->loopopt = streamer_read_uhwi (ib);
+       loop->owned_clique = streamer_read_hwi (ib);
+       loop->dont_vectorize = streamer_read_hwi (ib);
+       loop->force_vectorize = streamer_read_hwi (ib);
+diff --git a/gcc/lto-streamer-out.cc b/gcc/lto-streamer-out.cc
+index 5338a952c..ac15ddba6 100644
+--- a/gcc/lto-streamer-out.cc
++++ b/gcc/lto-streamer-out.cc
+@@ -2216,6 +2216,7 @@ output_cfg (struct output_block *ob, struct function *fn)
+       /* Write OMP SIMD related info.  */
+       streamer_write_hwi (ob, loop->safelen);
+       streamer_write_hwi (ob, loop->unroll);
++      streamer_write_uhwi (ob, loop->loopopt);
+       streamer_write_hwi (ob, loop->owned_clique);
+       streamer_write_hwi (ob, loop->dont_vectorize);
+       streamer_write_hwi (ob, loop->force_vectorize);
+diff --git a/gcc/testsuite/gcc.dg/ipa/remap-arrays-4.c b/gcc/testsuite/gcc.dg/ipa/remap-arrays-4.c
+new file mode 100644
+index 000000000..7326fd77e
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/ipa/remap-arrays-4.c
+@@ -0,0 +1,62 @@
++/* "#pragma loopopt remap" and "noremap": two heap arrays of records, each
++   with functions of its own.  The first has "remap", the second "noremap":
++   only the first is laid out again.  */
++/* { dg-do run } */
++/* { dg-options "-O2 -fremap-arrays -fno-ipa-icf -fdump-ipa-remap-arrays" } */
++
++#include <stdlib.h>
++
++#define RECORDS 100
++#define MARGIN 10
++
++#define ARRAY(x) \
++static double *x; \
++static void __attribute__ ((noinline)) \
++fill_##x (double *g, int n) \
++{ \
++  for (int i = 0; i < 3 * n; i += 3) \
++    { \
++      g[i] = i; \
++      g[i + 1] = 2.0 * i; \
++      g[i + 2] = -1.0; \
++    } \
++} \
++static double __attribute__ ((noinline)) \
++sweep_##x (double *g, int n) \
++{ \
++  double sum = 0.0; \
++  for (int i = 3; i < 3 * n; i += 3) \
++    { \
++      g[i] = g[i + 1] + g[i - 1]; \
++      sum += g[i]; \
++    } \
++  return sum; \
++}
++
++ARRAY (first)
++ARRAY (second)
++
++int
++main (void)
++{
++#pragma loopopt remap
++  double *p = malloc ((RECORDS + 2 * MARGIN) * 3 * sizeof (double));
++#pragma loopopt noremap
++  double *q = malloc ((RECORDS + 2 * MARGIN) * 3 * sizeof (double));
++  if (!p || !q)
++    return 0;
++  first = p + 3 * MARGIN;
++  second = q + 3 * MARGIN;
++  fill_first (first, RECORDS);
++  fill_second (second, RECORDS);
++  double expect = 0.0;
++  for (int c = 1; c < RECORDS; c++)
++    expect += 6.0 * c - 1.0;
++  if (sweep_first (first, RECORDS) != expect
++      || sweep_second (second, RECORDS) != expect)
++    abort ();
++  return 0;
++}
++
++/* { dg-final { scan-ipa-dump-times "120 records of 3 elements of 8 bytes" 1 "remap-arrays" } } */
++/* { dg-final { scan-ipa-dump-times "left as it is by \"#pragma loopopt\"" 1 "remap-arrays" } } */
+diff --git a/gcc/testsuite/gcc.dg/pragma-loopopt-1.c b/gcc/testsuite/gcc.dg/pragma-loopopt-1.c
+new file mode 100644
+index 000000000..20e3cd96a
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/pragma-loopopt-1.c
+@@ -0,0 +1,41 @@
++/* The diagnostics of "#pragma loopopt".  All are warnings: a pragma that
++   is not understood is ignored.  */
++/* { dg-do compile } */
++/* { dg-options "-O2 -Wpragmas" } */
++
++#pragma loopopt	/* { dg-warning "expected an item" } */
++#pragma loopopt push	/* { dg-warning "expected an item" } */
++#pragma loopopt pop	/* { dg-warning "without a matching 'push'" } */
++#pragma loopopt vectorize	/* { dg-warning "unknown item 'vectorize'" } */
++#pragma loopopt overlap_checks	/* { dg-warning "expected 'overlap_checks\\(N\\)'" } */
++#pragma loopopt overlap_checks(many)	/* { dg-warning "expected 'overlap_checks\\(N\\)'" } */
++#pragma loopopt unfold(2)	/* { dg-warning "'unfold' takes no argument" } */
++#pragma loopopt overlap_checks(32	/* { dg-warning "expected an argument in parentheses" } */
++#pragma loopopt 12	/* { dg-warning "expected an item" } */
++#pragma loopopt push unfold
++#pragma loopopt pop unfold	/* { dg-warning "expected nothing after 'pop'" } */
++#pragma loopopt pop
++#pragma loopopt push remap	/* { dg-warning "cannot be given with 'push'" } */
++
++/* The items of Clang are accepted, and checked.  */
++#pragma loopopt push split nosplit unroll_remainder(table) unroll_min_trip(32)
++#pragma loopopt pop
++#pragma loopopt unroll_remainder(ternary)	/* { dg-warning "expected 'unroll_remainder" } */
++#pragma loopopt unroll_min_trip(0)	/* { dg-warning "expected 'unroll_min_trip" } */
++
++int
++no_loop (int x)
++{
++#pragma loopopt unfold	/* { dg-warning "is not followed by a loop in this function" } */
++  return x + 1;
++}
++
++/* A macro is expanded.  */
++#define HOW nounfold
++void
++macro (int *x, int n)
++{
++#pragma loopopt HOW
++  for (int i = 0; i < n; i++)
++    x[i]++;
++}
+diff --git a/gcc/testsuite/gcc.dg/tree-ssa/loopopt-unfold-1.c b/gcc/testsuite/gcc.dg/tree-ssa/loopopt-unfold-1.c
+new file mode 100644
+index 000000000..5676dc7fc
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/tree-ssa/loopopt-unfold-1.c
+@@ -0,0 +1,76 @@
++/* "#pragma loopopt unfold" and "nounfold": loop unfolding for one loop, for
++   the loops of one function and for a region, without -floop-unfolding;
++   and not for a loop that refuses, with it.  The loops are Fig. 6 of Song,
++   Kavi and Cytron: two iterations make j the counter of two iterations
++   before.  */
++/* { dg-do compile } */
++/* { dg-options "-O3 -fno-ipa-icf -fdump-tree-unfold-details" } */
++
++#define LOOP(statement) \
++  statement \
++    { \
++      a[i] = b[i] + b[j]; \
++      c[i] = c[j] * b[i]; \
++      j = i - wrap; \
++      wrap = 1; \
++      i++; \
++    }
++
++void
++plain (double *restrict a, const double *restrict b, double *restrict c,
++       int n, int j, int wrap)
++{
++  int i = 2;
++  LOOP (for (; i < n;))
++}
++
++void
++next_loop (double *restrict a, const double *restrict b, double *restrict c,
++	   int n, int j, int wrap)
++{
++  int i = 2;
++#pragma loopopt unfold
++  LOOP (for (; i < n;))
++}
++
++#pragma loopopt unfold
++void
++next_function (double *restrict a, const double *restrict b,
++	       double *restrict c, int n, int j, int wrap)
++{
++  int i = 2;
++  LOOP (while (i < n))
++}
++
++#pragma loopopt push unfold
++void
++in_region (double *restrict a, const double *restrict b, double *restrict c,
++	   int n, int j, int wrap)
++{
++  int i = 2;
++  if (i < n)
++    do
++      LOOP ()
++    while (i < n);
++}
++
++void
++refused (double *restrict a, const double *restrict b, double *restrict c,
++	 int n, int j, int wrap)
++{
++  int i = 2;
++#pragma loopopt nounfold
++  LOOP (for (; i < n;))
++}
++#pragma loopopt pop
++
++void
++after (double *restrict a, const double *restrict b, double *restrict c,
++       int n, int j, int wrap)
++{
++  int i = 2;
++  LOOP (for (; i < n;))
++}
++
++/* next_loop, next_function and in_region.  */
++/* { dg-final { scan-tree-dump-times "loop unfolded: 2 iterations peeled" 3 "unfold" } } */
+diff --git a/gcc/testsuite/gcc.dg/tree-ssa/loopopt-unfold-2.c b/gcc/testsuite/gcc.dg/tree-ssa/loopopt-unfold-2.c
+new file mode 100644
+index 000000000..662ef9e23
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/tree-ssa/loopopt-unfold-2.c
+@@ -0,0 +1,33 @@
++/* With -floop-unfolding, "#pragma loopopt nounfold" keeps a loop as it
++   is.  */
++/* { dg-do compile } */
++/* { dg-options "-O3 -floop-unfolding -fno-ipa-icf -fdump-tree-unfold-details" } */
++
++void
++unfolded (double *restrict a, const double *restrict b, double *restrict c,
++	  int n, int j, int wrap)
++{
++  for (int i = 2; i < n; i++)
++    {
++      a[i] = b[i] + b[j];
++      c[i] = c[j] * b[i];
++      j = i - wrap;
++      wrap = 1;
++    }
++}
++
++void
++refused (double *restrict a, const double *restrict b, double *restrict c,
++	 int n, int j, int wrap)
++{
++#pragma loopopt nounfold
++  for (int i = 2; i < n; i++)
++    {
++      a[i] = b[i] + b[j];
++      c[i] = c[j] * b[i];
++      j = i - wrap;
++      wrap = 1;
++    }
++}
++
++/* { dg-final { scan-tree-dump-times "loop unfolded: 2 iterations peeled" 1 "unfold" } } */
+diff --git a/gcc/testsuite/gcc.dg/vect/loopopt-overlap-1.c b/gcc/testsuite/gcc.dg/vect/loopopt-overlap-1.c
+new file mode 100644
+index 000000000..e4ed8497e
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/vect/loopopt-overlap-1.c
+@@ -0,0 +1,49 @@
++/* "#pragma loopopt overlap_checks(N)": the number of run-time tests for
++   overlap that one loop may be given.  The loop needs more than the
++   default allows; with 0 a loop that needs one test is left alone.  */
++/* { dg-do compile } */
++/* { dg-require-effective-target vect_double } */
++/* { dg-additional-options "-fno-ipa-icf" } */
++
++void
++too_many (double *a, double *b, double *c, double *d, double *e, double *f,
++	  double *g, double *h, int n)
++{
++  for (int i = 0; i < n; i++)
++    {
++      a[i] = b[i] + c[i];
++      d[i] = e[i] * f[i];
++      g[i] = h[i] - a[i];
++    }
++}
++
++void
++allowed (double *a, double *b, double *c, double *d, double *e, double *f,
++	 double *g, double *h, int n)
++{
++#pragma loopopt overlap_checks(40)
++  for (int i = 0; i < n; i++)
++    {
++      a[i] = b[i] + c[i];
++      d[i] = e[i] * f[i];
++      g[i] = h[i] - a[i];
++    }
++}
++
++void
++none (double *a, double *b, int n)
++{
++#pragma loopopt overlap_checks(0)
++  for (int i = 0; i < n; i++)
++    a[i] = b[i] + 1.0;
++}
++
++void
++one (double *a, double *b, int n)
++{
++  for (int i = 0; i < n; i++)
++    a[i] = b[i] + 1.0;
++}
++
++/* allowed and one.  */
++/* { dg-final { scan-tree-dump-times "vectorized 1 loops" 2 "vect" } } */
+diff --git a/gcc/testsuite/gcc.dg/vect/loopopt-stores-1.c b/gcc/testsuite/gcc.dg/vect/loopopt-stores-1.c
+new file mode 100644
+index 000000000..c61e3432a
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/vect/loopopt-stores-1.c
+@@ -0,0 +1,58 @@
++/* "#pragma loopopt unconditional_stores", for a loop and for a function:
++   what -fstore-loaded-memory says, without the option.  */
++/* { dg-do run { target { x86_64-*-* && avx2_runtime } } } */
++/* { dg-additional-options "-O3 -mavx2 -fno-ipa-icf -fdump-tree-vect-details" } */
++
++extern void abort (void);
++
++struct node { float a; unsigned long state; };
++
++static void __attribute__ ((noinline))
++by_loop (struct node *p, int n, unsigned long mask, unsigned long bit)
++{
++#pragma loopopt unconditional_stores
++  for (int i = 0; i < n; i++)
++    if ((p[i].state & mask) == mask)
++      p[i].state ^= bit;
++}
++
++#pragma loopopt unconditional_stores
++static void __attribute__ ((noinline))
++by_function (struct node *p, int n, unsigned long mask, unsigned long bit)
++{
++  for (int i = 0; i < n; i++)
++    if ((p[i].state & mask) == mask)
++      p[i].state ^= bit;
++}
++
++static void __attribute__ ((noinline))
++plain (struct node *p, int n, unsigned long mask, unsigned long bit)
++{
++  for (int i = 0; i < n; i++)
++    if ((p[i].state & mask) == mask)
++      p[i].state ^= bit;
++}
++
++int
++main (void)
++{
++  struct node p[64], q[64], r[64];
++#pragma GCC novector
++  for (int i = 0; i < 64; i++)
++    {
++      p[i].a = q[i].a = r[i].a = 1.0f;
++      p[i].state = q[i].state = r[i].state = i;
++    }
++  by_loop (p, 64, 3, 16);
++  by_function (q, 64, 3, 16);
++  plain (r, 64, 3, 16);
++#pragma GCC novector
++  for (int i = 0; i < 64; i++)
++    if (p[i].state != r[i].state || q[i].state != r[i].state
++	|| p[i].a != 1.0f || q[i].a != 1.0f)
++      abort ();
++  return 0;
++}
++
++/* by_loop and by_function.  */
++/* { dg-final { scan-tree-dump-times "vectorized 1 loops" 2 "vect" } } */
+diff --git a/gcc/tree-cfg.cc b/gcc/tree-cfg.cc
+index 51858d9f2..5a38880dd 100644
+--- a/gcc/tree-cfg.cc
++++ b/gcc/tree-cfg.cc
+@@ -260,6 +260,10 @@ replace_loop_annotate_in_block (basic_block bb, class loop *loop)
+ 	case annot_expr_maybe_infinite_kind:
+ 	  loop->finite_p = false;
+ 	  break;
++	case annot_expr_loopopt_kind:
++	  loop->loopopt
++	    |= (unsigned) tree_to_uhwi (gimple_call_arg (stmt, 2));
++	  break;
+ 	default:
+ 	  gcc_unreachable ();
+ 	}
+@@ -311,6 +315,7 @@ replace_loop_annotate (void)
+ 	    case annot_expr_vector_kind:
+ 	    case annot_expr_parallel_kind:
+ 	    case annot_expr_maybe_infinite_kind:
++	    case annot_expr_loopopt_kind:
+ 	      break;
+ 	    default:
+ 	      gcc_unreachable ();
+@@ -8558,6 +8563,8 @@ print_loop_info (FILE *file, const class loop *loop, const char *prefix)
+     fprintf (file, ", finite_p");
+   if (loop->unroll)
+     fprintf (file, "\n%sunroll %d", prefix, loop->unroll);
++  if (loop->loopopt)
++    fprintf (file, "\n%sloopopt %#x", prefix, loop->loopopt);
+   if (loop->nb_iterations)
+     {
+       fprintf (file, "\n%sniter ", prefix);
+diff --git a/gcc/tree-core.h b/gcc/tree-core.h
+index 07e9318f5..9255966c4 100644
+--- a/gcc/tree-core.h
++++ b/gcc/tree-core.h
+@@ -1068,9 +1068,18 @@ enum annot_expr_kind {
+   annot_expr_vector_kind,
+   annot_expr_parallel_kind,
+   annot_expr_maybe_infinite_kind,
++  annot_expr_loopopt_kind,
+   annot_expr_kind_last
+ };
+ 
++/* What "#pragma loopopt" says about a loop: the data of an annotation of
++   the kind annot_expr_loopopt_kind, and the field loopopt of a loop.  */
++#define LOOPOPT_UNFOLD			1
++#define LOOPOPT_NOUNFOLD		2
++#define LOOPOPT_UNCONDITIONAL_STORES	4
++/* From this bit on: the N of overlap_checks(N), plus one.  */
++#define LOOPOPT_OVERLAP_CHECKS_SHIFT	8
++
+ /* The kind of a TREE_CLOBBER_P CONSTRUCTOR node.  Other than _UNDEF, these are
+    in roughly sequential order.  */
+ enum clobber_kind {
+diff --git a/gcc/tree-if-conv.cc b/gcc/tree-if-conv.cc
+index 61e6ed80c..2ffc1dfe0 100644
+--- a/gcc/tree-if-conv.cc
++++ b/gcc/tree-if-conv.cc
+@@ -124,6 +124,8 @@ along with GCC; see the file COPYING3.  If not see
+ #include "tree-vectorizer.h"
+ #include "tree-eh.h"
+ #include "cgraph.h"
++#include "stringpool.h"
++#include "attribs.h"
+ 
+ /* For lang_hooks.types.type_for_mode.  */
+ #include "langhooks.h"
+@@ -899,6 +901,23 @@ base_object_writable (tree ref)
+    unconditionally read once then we are conditionally writing to memory
+    which is defined as read and write and is bound to the definition
+    we are seeing.  */
++/* Whether memory that an iteration loads may be stored to in the loop of
++   STMT: with -fstore-loaded-memory, and where "#pragma loopopt
++   unconditional_stores" says so for the loop or for its function.  */
++
++static bool
++store_loaded_memory_p (gimple *stmt)
++{
++  if (flag_store_loaded_memory)
++    return true;
++  basic_block bb = gimple_bb (stmt);
++  if (bb && bb->loop_father
++      && (bb->loop_father->loopopt & LOOPOPT_UNCONDITIONAL_STORES))
++    return true;
++  return lookup_attribute ("loopopt unconditional stores",
++			   DECL_ATTRIBUTES (current_function_decl)) != NULL;
++}
++
+ static bool
+ ifcvt_memrefs_wont_trap (gimple *stmt, vec<data_reference_p> drs)
+ {
+@@ -949,7 +968,7 @@ ifcvt_memrefs_wont_trap (gimple *stmt, vec<data_reference_p> drs)
+       /* With -fstore-loaded-memory the user has said that memory which an
+ 	 iteration loads may be stored to: it can be written, and no other
+ 	 thread writes it meanwhile.  */
+-      if (flag_store_loaded_memory && DR_RW_UNCONDITIONALLY (*master_dr))
++      if (store_loaded_memory_p (stmt) && DR_RW_UNCONDITIONALLY (*master_dr))
+ 	return true;
+     }
+ 
+diff --git a/gcc/tree-loop-fuse.cc b/gcc/tree-loop-fuse.cc
+index 76ce4536e..04727d0aa 100644
+--- a/gcc/tree-loop-fuse.cc
++++ b/gcc/tree-loop-fuse.cc
+@@ -78,6 +78,9 @@ along with GCC; see the file COPYING3.  If not see
+ #include "tree-ssa-alias.h"
+ #include "tree-dfa.h"
+ #include "tree-eh.h"
++#include "cgraph.h"
++#include "stringpool.h"
++#include "attribs.h"
+ 
+ namespace {
+ 
+@@ -556,6 +559,24 @@ public:
+ 
+   unsigned int execute (function *fun) final override
+   {
++    /* "#pragma loopopt nofuse" keeps the loops of a function apart, and
++       where some function of the program has "fuse", only those that have
++       it are taken.  */
++    if (lookup_attribute ("loopopt nofuse", DECL_ATTRIBUTES (fun->decl)))
++      return 0;
++    static int selected = -1;
++    if (selected < 0)
++      {
++	selected = 0;
++	cgraph_node *node;
++	FOR_EACH_FUNCTION (node)
++	  if (lookup_attribute ("loopopt fuse", DECL_ATTRIBUTES (node->decl)))
++	    selected = 1;
++      }
++    if (selected
++	&& !lookup_attribute ("loopopt fuse", DECL_ATTRIBUTES (fun->decl)))
++      return 0;
++
+     loop_optimizer_init (LOOPS_NORMAL | LOOPS_HAVE_RECORDED_EXITS);
+     unsigned fused = 0;
+     if (number_of_loops (fun) > 2)
+diff --git a/gcc/tree-pretty-print.cc b/gcc/tree-pretty-print.cc
+index 79e0a734d..abdee6a16 100644
+--- a/gcc/tree-pretty-print.cc
++++ b/gcc/tree-pretty-print.cc
+@@ -3708,6 +3708,10 @@ dump_generic_node (pretty_printer *pp, tree node, int spc, dump_flags_t flags,
+ 	case annot_expr_maybe_infinite_kind:
+ 	  pp_string (pp, ", maybe-infinite");
+ 	  break;
++	case annot_expr_loopopt_kind:
++	  pp_string (pp, ", loopopt ");
++	  dump_generic_node (pp, TREE_OPERAND (node, 2), spc, flags, false);
++	  break;
+ 	default:
+ 	  gcc_unreachable ();
+ 	}
+diff --git a/gcc/tree-ssa-loop-unfold.cc b/gcc/tree-ssa-loop-unfold.cc
+index a9e202a3a..b208e4fc3 100644
+--- a/gcc/tree-ssa-loop-unfold.cc
++++ b/gcc/tree-ssa-loop-unfold.cc
+@@ -347,6 +347,11 @@ unfold_loops (function *fun)
+   bool changed = false;
+   for (auto loop : loops_list (fun, LI_ONLY_INNERMOST))
+     {
++      /* "#pragma loopopt unfold" and "nounfold" come before the option.  */
++      if ((loop->loopopt & LOOPOPT_NOUNFOLD)
++	  || !(flag_loop_unfolding || (loop->loopopt & LOOPOPT_UNFOLD)))
++	continue;
++
+       if (loop->unroll
+ 	  || !optimize_loop_for_speed_p (loop)
+ 	  || !single_exit (loop)
+@@ -425,9 +430,17 @@ public:
+     : gimple_opt_pass (pass_data_loop_unfold, ctxt)
+   {}
+ 
+-  bool gate (function *) final override
++  bool gate (function *fun) final override
+   {
+-    return flag_loop_unfolding != 0;
++    if (flag_loop_unfolding)
++      return true;
++    /* Without the option, for the loops that "#pragma loopopt unfold" was
++       given for.  */
++    if (optimize && loops_for_fn (fun))
++      for (auto loop : loops_list (fun, 0))
++	if (loop->loopopt & LOOPOPT_UNFOLD)
++	  return true;
++    return false;
+   }
+ 
+   unsigned int execute (function *fun) final override
+diff --git a/gcc/tree-vect-data-refs.cc b/gcc/tree-vect-data-refs.cc
+index 159475f31..3a7d7c488 100644
+--- a/gcc/tree-vect-data-refs.cc
++++ b/gcc/tree-vect-data-refs.cc
+@@ -251,8 +251,13 @@ vect_get_smallest_scalar_type (stmt_vec_info stmt_info, tree scalar_type)
+    vect-max-version-for-alias-checks.  */
+ 
+ static unsigned
+-vect_max_alias_checks (void)
++vect_max_alias_checks (loop_vec_info loop_vinfo)
+ {
++  /* "#pragma loopopt overlap_checks(N)" comes first.  */
++  unsigned said = (LOOP_VINFO_LOOP (loop_vinfo)->loopopt
++		   >> LOOPOPT_OVERLAP_CHECKS_SHIFT);
++  if (said)
++    return said - 1;
+   if (flag_runtime_overlap_check >= 0)
+     return flag_runtime_overlap_check;
+   return param_vect_max_version_for_alias_checks;
+@@ -263,7 +268,7 @@ vect_mark_for_runtime_alias_test (ddr_p ddr, loop_vec_info loop_vinfo)
+ {
+   class loop *loop = LOOP_VINFO_LOOP (loop_vinfo);
+ 
+-  if (vect_max_alias_checks () == 0)
++  if (vect_max_alias_checks (loop_vinfo) == 0)
+     return opt_result::failure_at (vect_location,
+ 				   "will not create alias checks, as"
+ 				   " -fruntime-overlap-check= or"
+@@ -4468,8 +4473,10 @@ vect_prune_runtime_alias_test_list (loop_vec_info loop_vinfo)
+ 		     may_alias_ddrs.length (), count);
+   /* A number that was asked for with -fruntime-overlap-check= is taken as
+      it is; the default is lower with the cheap cost model.  */
+-  unsigned limit = vect_max_alias_checks ();
++  unsigned limit = vect_max_alias_checks (loop_vinfo);
+   if (flag_runtime_overlap_check < 0
++      && !(LOOP_VINFO_LOOP (loop_vinfo)->loopopt
++	   >> LOOPOPT_OVERLAP_CHECKS_SHIFT)
+       && loop_cost_model (LOOP_VINFO_LOOP (loop_vinfo)) == VECT_COST_MODEL_CHEAP)
+     limit = limit * 6 / 10;
+   if (count > limit)
+diff --git a/gcc/tree.h b/gcc/tree.h
+index f8b2d718b..0919aa2c2 100644
+--- a/gcc/tree.h
++++ b/gcc/tree.h
+@@ -7197,4 +7197,10 @@ extern bool disjoint_version_decls (tree, tree);
+ /* Checks if two overlapping decls are not mergeable.  */
+ extern bool diagnose_versioned_decls (tree, tree);
+ 
++/* "#pragma loopopt remap" (KIND 1) or "noremap" (KIND 2) was seen at LOC in
++   the function FNDECL: for the next allocation after it, or with
++   WHOLE_FUNCTION for every allocation of the function.  In gimple.cc.  */
++extern void loopopt_note_remap_pragma (location_t loc, int kind, tree fndecl,
++				       bool whole_function);
++
+ #endif  /* GCC_TREE_H  */
+-- 
+2.52.0
+

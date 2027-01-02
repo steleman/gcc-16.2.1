@@ -12,8 +12,8 @@ proposed to the GCC project.
 
 | Branch | Contents |
 |---|---|
-| `main` | The source that the RPMs are built from: the tarball, Fedora's patches, and the nine patches of the large code model series. |
-| `loop-work` | `main` plus seven patches for loop optimizations: array remapping, loop fusion at link time, loop unfolding and three supporting options. Not in the RPMs. |
+| `main` | The tarball, Fedora's patches, and the nine patches of the large code model series. The first set of RPMs (`lpic1`) was built from it. |
+| `loop-work` | `main` plus nine patches for loop optimizations: array remapping, loop fusion at link time, loop unfolding, three supporting options and `#pragma loopopt`. The current RPMs (`lpic2.loop1`) are built from it. |
 | `research-docs` | The documents (LaTeX and PDF) that describe the loop work in GCC and LLVM. No source. |
 
 ## How `main` is built up
@@ -47,8 +47,8 @@ linker that implement the same sequences:
 
 ## The loop work on this branch
 
-This branch, `loop-work`, is `main` plus nine commits. They are not in the
-RPMs.
+This branch, `loop-work`, is `main` plus nine commits. The current RPMs
+are built from it.
 
 | Option | What it does |
 |---|---|
@@ -65,7 +65,8 @@ or one array: `unfold`, `nounfold`, `interchange`, `nointerchange`,
 loop or a function, or for a region between `push` and `pop`. It is
 implemented for C, and its spelling is shared with Clang.
 
-The nine commits are also in `loop-patches/` as patch files.
+The nine commits are also in `loop-patches/` as patch files, and in
+`rpm/loop-patches/` under the names that the spec file gives them.
 
 The options are off by default. They are described, with measurements and
 with the cases in which they must not be used, in the documents on the
@@ -83,11 +84,29 @@ GCC test suite was not run with any of them.
 used to build the packages natively under emulation in a container; see
 `rpm/README.md`.
 
-Both are built (31 December 2026):
+Two sets have been built.
+
+**Current (2 January 2027), from the branch `loop-work`:** the large code
+model series and the nine loop patches, built with the Binutils that have
+the large code model support (`binutils-2.46.1-1.fc44.lpic2`), which the
+packages also require. Their spec file and build files are in `rpm/` on
+`loop-work`.
+
+- aarch64: release `16.2.1-3.fc44.lpic2.loop1.nolto`, 95 packages.
+- riscv64: release `16.2.1-3.fc44.lpic2.loop1.nolto`, 83 packages. There
+  are no COBOL, offloading or hardware-assisted address sanitizer packages
+  for it.
+
+On both, the compiler was built with a plain bootstrap, without the
+profile-guided round and without link-time optimization of the compiler
+itself, because the builds run under emulation. The packages were built
+and not yet installed or tested.
+
+**First (31 December 2026), from `main`:** the large code model series
+only, with Fedora's own Binutils. Their spec file is in `rpm/` on `main`.
 
 - aarch64: release `16.2.1-3.fc44.lpic1`, 95 packages.
-- riscv64: release `16.2.1-3.fc44.lpic1.nolto`, 83 packages. The compiler
-  was built with a plain bootstrap, without the profile-guided round and
-  without link-time optimization of the compiler itself. There are no
-  COBOL, offloading or hardware-assisted address sanitizer packages for
-  it.
+- riscv64: release `16.2.1-3.fc44.lpic1.nolto`, 83 packages, plain
+  bootstrap as above.
+
+The packages themselves are not in this repository.

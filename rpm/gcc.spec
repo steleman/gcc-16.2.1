@@ -204,12 +204,19 @@ Summary: Various compilers (C, C++, Objective-C, ...)
 Name: gcc
 Version: %{gcc_version}
 # Marks these packages as the large code model build, to tell them from
-# Fedora's own.  riscv64 is built without the profile-guided bootstrap and
-# without link-time optimization of the compiler, and says so.
-%ifarch riscv64
-%global lpic_suffix .lpic1.nolto
+# Fedora's own.  aarch64 and riscv64 are built under emulation, without the
+# profile-guided bootstrap and without link-time optimization of the
+# compiler, and say so.
+# lpic2: built with, and requiring, the binutils that have the large code
+# model support (binutils-2.46.1-1.fc44.lpic2).
+# loop1: with the loop optimizations (Patch300 and after).
+%ifarch aarch64 riscv64
+%global lpic_suffix .lpic2.loop1.nolto
 %else
-%global lpic_suffix .lpic1
+%global lpic_suffix .lpic2.loop1
+%endif
+%ifarch aarch64 riscv64
+%global lpic_binutils 2.46.1-1%{?dist}.lpic2
 %endif
 Release: %{gcc_release}%{?dist}%{lpic_suffix}
 # License notes for some of the less obvious ones:
@@ -261,6 +268,10 @@ URL: http://gcc.gnu.org
 # Need binutils which support --generate-missing-build-notes=yes >= 2.31
 # Need binutils which support .base64 >= 2.43
 BuildRequires: binutils >= 2.43
+# Need binutils that assemble and link the large code model sequences
+%if 0%{?lpic_binutils:1}
+BuildRequires: binutils >= %{lpic_binutils}
+%endif
 # While gcc doesn't include statically linked binaries, during testing
 # -static is used several times.
 BuildRequires: glibc-static
@@ -332,6 +343,10 @@ Requires: cpp = %{version}-%{release}
 # Need binutils which support --generate-missing-build-notes=yes >= 2.31
 # Need binutils that support .base64 >= 2.43
 Requires: binutils >= 2.43
+# Need binutils that assemble and link the large code model sequences
+%if 0%{?lpic_binutils:1}
+Requires: binutils >= %{lpic_binutils}
+%endif
 # Make sure gdb will understand DW_FORM_strp
 Conflicts: gdb < 5.1-2
 Requires: glibc-devel >= 2.2.90-12
@@ -392,6 +407,18 @@ Patch205: gcc16-mcmodel-large-pic-06-riscv-large-pic-enable.patch
 Patch206: gcc16-mcmodel-large-pic-07-riscv-large-pic-tests.patch
 Patch207: gcc16-mcmodel-large-pic-08-riscv-large-model-eh-sdata8.patch
 Patch208: gcc16-mcmodel-large-pic-09-libgcc-eh-frame-hdr-sdata8.patch
+
+# Loop optimizations: array remapping, loop fusion at link time, loop
+# unfolding, and "#pragma loopopt".  All are off unless asked for.
+Patch300: gcc16-loop-01-ipa-add-fremap-arrays-heap-arrays-of-records.patch
+Patch301: gcc16-loop-02-ipa-inline-add-flto-loop-fusion-keep-routine.patch
+Patch302: gcc16-loop-03-ipa-flag-versioning-for-flto-loop-fusion-and.patch
+Patch303: gcc16-loop-04-tree-optimization-add-a-loop-fusion-pass-for.patch
+Patch304: gcc16-loop-05-tree-if-conv-add-fstore-loaded-memory.patch
+Patch305: gcc16-loop-06-vect-add-fruntime-overlap-check-n.patch
+Patch306: gcc16-loop-07-tree-optimization-add-loop-unfolding-floop-u.patch
+Patch307: gcc16-loop-08-c-add-pragma-loopopt-the-loop-options-for-on.patch
+Patch308: gcc16-loop-09-c-pragma-loopopt-interchange-and-nointerchan.patch
 
 # On ARM EABI systems, we do want -gnueabi to be part of the
 # target triple.
@@ -1350,6 +1377,7 @@ touch -r isl-0.24/m4/ax_prog_cxx_for_build.m4 isl-0.24/m4/ax_prog_cc_for_build.m
 %endif
 
 %autopatch -p1 -m 200 -M 208
+%autopatch -p1 -m 300 -M 308
 
 %ifarch %{arm}
 rm -f gcc/testsuite/go.test/test/fixedbugs/issue19182.go
@@ -1751,7 +1779,7 @@ CONFIGURE_OPTS_NATIVE="\
 	--build=%{gcc_target_platform} \
 %endif
 %if 0%{?fedora} >= 35 || 0%{?rhel} >= 9
-%ifnarch %{arm} riscv64
+%ifnarch %{arm} aarch64 riscv64
 	--with-build-config=bootstrap-lto --enable-link-serialization=1 \
 %endif
 %endif
@@ -1785,7 +1813,7 @@ CC="$CC" CXX="$CXX" CFLAGS="$OPT_FLAGS" \
 # riscv64 is built under emulation: no profile-guided bootstrap and no
 # link-time optimization of the compiler itself (each front end took about
 # 20 hours to link that way).
-%ifarch sparc sparcv9 sparc64 riscv64
+%ifarch sparc sparcv9 sparc64 aarch64 riscv64
 make %{?_smp_mflags} BOOT_CFLAGS="$OPT_FLAGS" LDFLAGS_FOR_TARGET=-Wl,-z,relro,-z,now bootstrap
 %else
 make %{?_smp_mflags} BOOT_CFLAGS="$OPT_FLAGS" LDFLAGS_FOR_TARGET=-Wl,-z,relro,-z,now profiledbootstrap
@@ -5205,6 +5233,18 @@ end
 %endif
 
 %changelog
+* Thu Dec 31 2026 Stefan Teleman <stefan.teleman@gmail.com> 16.2.1-3.lpic2.loop1
+- add the loop optimizations: -fremap-arrays, -flto-loop-fusion,
+  -fstore-loaded-memory, -fruntime-overlap-check=, -floop-unfolding and
+  "#pragma loopopt"; the release ends in .lpic2.loop1.nolto
+
+* Thu Dec 31 2026 Stefan Teleman <stefan.teleman@gmail.com> 16.2.1-3.lpic2
+- build with, and require, binutils-2.46.1-1.fc44.lpic2, which assemble
+  and link the large code model sequences
+- aarch64: plain bootstrap as on riscv64, without profile feedback and
+  without link-time optimization of the compiler; the release of both
+  ends in .lpic2.nolto
+
 * Tue Dec 29 2026 Stefan Teleman <stefan.teleman@gmail.com> 16.2.1-3.lpic1
 - riscv64: plain bootstrap, without profile feedback and without link-time
   optimization of the compiler; the release of those packages ends in

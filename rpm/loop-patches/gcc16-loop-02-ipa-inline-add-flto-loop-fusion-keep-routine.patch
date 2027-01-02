@@ -1,0 +1,164 @@
+From 6813b769b8eedba9e44d507cbe0a0c459d6ed842 Mon Sep 17 00:00:00 2001
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Date: Tue, 29 Dec 2026 03:08:07 -0500
+Subject: [PATCH 2/5] ipa-inline: Add -flto-loop-fusion: keep routines that are
+ a loop inlinable
+
+First part of fusing the loops of routines that are called in a row.  With
+-flto-loop-fusion the inliner
+
+- does not inline a function into a caller that it can come to call back;
+- does not grow a function that is within --param max-inline-insns-auto
+  and called from several places past that limit by inlining into it: a
+  routine that is a loop with a rarely made call stays a loop;
+
+and --param max-inline-insns-auto and --param inline-unit-growth default
+to 60 and 300, since such routines are somewhat over the usual size and
+are called in many places.
+
+On libquantum 0.2.4 the three gate routines are then inlined at all 184
+call sites, where none was before.  Nothing is fused yet; the run time is
+unchanged.
+
+gcc/ChangeLog:
+
+	* common.opt (flto-loop-fusion): New option.
+	* ipa-inline.cc (calls_back_p): New function.
+	(can_inline_edge_p): Use it, and keep small functions with several
+	callers small, with -flto-loop-fusion.
+	* opts.cc (finish_options): Raise two inlining parameters with
+	-flto-loop-fusion.
+
+Assisted-by: Claude Code (Fable 5.2)
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ gcc/common.opt    |  4 +++
+ gcc/ipa-inline.cc | 68 +++++++++++++++++++++++++++++++++++++++++++++++
+ gcc/opts.cc       | 10 +++++++
+ 3 files changed, 82 insertions(+)
+
+diff --git a/gcc/common.opt b/gcc/common.opt
+index ff65b45ef..c1c78fd3a 100644
+--- a/gcc/common.opt
++++ b/gcc/common.opt
+@@ -2227,6 +2227,10 @@ fipa-struct-reorg
+ Common Ignore
+ Does nothing. Preserved for backward compatibility.
+ 
++flto-loop-fusion
++Common Var(flag_lto_loop_fusion) Init(0)
++With -flto, fuse the loops of routines that are called one after another.
++
+ fremap-arrays
+ Common Var(flag_remap_arrays) Init(0)
+ Lay out heap arrays that are used as arrays of records as records of arrays.
+diff --git a/gcc/ipa-inline.cc b/gcc/ipa-inline.cc
+index 24d8974d5..001062c5c 100644
+--- a/gcc/ipa-inline.cc
++++ b/gcc/ipa-inline.cc
+@@ -178,6 +178,49 @@ static int overall_size;
+ static bool has_nonzero_ipa_profile;
+ static profile_count spec_rem;
+ 
++/* Can FROM come to call TO, itself or through what it calls?  Used with
++   -flto-loop-fusion, where a function is not inlined into a caller that it
++   calls back.  The answers are kept: the question is asked for every edge
++   many times.  */
++
++static bool
++calls_back_p (cgraph_node *from, cgraph_node *to)
++{
++  static hash_map<cgraph_node *, hash_map<cgraph_node *, bool> *> *cache;
++  if (!cache)
++    cache = new hash_map<cgraph_node *, hash_map<cgraph_node *, bool> *>;
++  bool existed;
++  hash_map<cgraph_node *, bool> *&row = cache->get_or_insert (from, &existed);
++  if (!existed)
++    row = new hash_map<cgraph_node *, bool>;
++  if (bool *known = row->get (to))
++    return *known;
++
++  hash_set<cgraph_node *> seen;
++  auto_vec<cgraph_node *> work;
++  work.safe_push (from);
++  bool found = false;
++  while (!found && !work.is_empty () && seen.elements () < 4096)
++    {
++      cgraph_node *n = work.pop ();
++      if (seen.add (n))
++	continue;
++      for (cgraph_edge *e = n->callees; e; e = e->next_callee)
++	{
++	  cgraph_node *c = e->callee->ultimate_alias_target ();
++	  if (c == to)
++	    {
++	      found = true;
++	      break;
++	    }
++	  if (!seen.contains (c))
++	    work.safe_push (c);
++	}
++    }
++  row->put (to, found);
++  return found;
++}
++
+ /* Return false when inlining edge E would lead to violating
+    limits on function unit growth or stack usage growth.
+ 
+@@ -391,6 +434,31 @@ can_inline_edge_p (struct cgraph_edge *e, bool report,
+       e->inline_failed = CIF_BODY_NOT_AVAILABLE;
+       inlinable = false;
+     }
++  /* With -flto-loop-fusion, a function that calls its caller back is not
++     inlined into it: the caller would call itself, and would then not be
++     inlined where it is called in a row with others.  */
++  if (flag_lto_loop_fusion && !early && callee != caller
++      && calls_back_p (callee, caller))
++    {
++      e->inline_failed = CIF_RECURSIVE_INLINING;
++      inlinable = false;
++    }
++  /* And a function that is small enough to be inlined where it is called,
++     and is called from several places, is not made too large for that by
++     inlining something into it: a routine that is a loop with a call that
++     is rarely made is to stay a loop.  */
++  if (flag_lto_loop_fusion && !early && inlinable && callee != caller
++      && caller->callers && caller->callers->next_caller)
++    {
++      ipa_size_summary *size = ipa_size_summaries->get (caller);
++      int limit = opt_for_fn (caller->decl, param_max_inline_insns_auto);
++      if (size && size->size <= limit
++	  && size->size + estimate_edge_growth (e) > limit)
++	{
++	  e->inline_failed = CIF_MAX_INLINE_INSNS_AUTO_LIMIT;
++	  inlinable = false;
++	}
++    }
+   if (!early && (!opt_for_fn (callee->decl, optimize)
+ 		 || !opt_for_fn (caller->decl, optimize)))
+     {
+diff --git a/gcc/opts.cc b/gcc/opts.cc
+index 6658b6acd..87c45aa1f 100644
+--- a/gcc/opts.cc
++++ b/gcc/opts.cc
+@@ -1108,6 +1108,16 @@ void
+ finish_options (struct gcc_options *opts, struct gcc_options *opts_set,
+ 		location_t loc)
+ {
++  /* The routines whose loops are to be fused have to be inlined where they
++     are called: a loop between a few tests is somewhat over the usual
++     limit.  */
++  if (opts->x_flag_lto_loop_fusion)
++    {
++      SET_OPTION_IF_UNSET (opts, opts_set, param_max_inline_insns_auto, 60);
++      /* They are called in many places.  */
++      SET_OPTION_IF_UNSET (opts, opts_set, param_inline_unit_growth, 300);
++    }
++
+   if (opts->x_dump_base_name
+       && ! opts->x_dump_base_name_prefixed)
+     {
+-- 
+2.52.0
+
