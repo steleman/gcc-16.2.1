@@ -1673,11 +1673,17 @@ by running each. Here the advisor lists the groupings
   above the row that the next nest writes through the same pointer;
   patch 0019 corrects it.
 \item \textbf{Inside another loop} (a loop over time steps around the
-  nests) both fuse as well; the test stands inside that loop. GCC
-  compares the ranges of one iteration of it, Clang those of all its
-  iterations. The three nests inside 20 time steps take 0.57 seconds as
-  written and 0.39 fused with Clang, 0.59 and 0.41 with GCC. GCC's
-  patch 0020 corrects an internal error there.
+  nests) both fuse as well; the test stands inside that loop and
+  compares the ranges of one iteration of it. The three nests inside 20
+  time steps take 0.57 seconds as written and 0.39 fused with Clang,
+  0.59 and 0.41 with GCC. GCC's patch 0020 corrects an internal error
+  there.
+\item \textbf{To measure the groupings:} \path{fuse-group-search.py}
+  (\path{llvm/utils} in the LLVM fork, \path{contrib} in the GCC fork)
+  builds and runs the program once for every grouping of a row of
+  nests whose group numbers are macros (\texttt{fuse\_group(FG1)},
+  \texttt{(FG2)}, \ldots) and prints them from the fastest to the
+  slowest. The design document for loop nests has an example.
 \item Tests: \path{fuse-groups-overlap-checks.ll} in
   \path{llvm/test/Transforms/LoopFusion}; in GCC
   \path{loopopt-fuse-group-2.c} to \path{loopopt-fuse-group-4.c}.
@@ -2502,8 +2508,8 @@ by 1024: 0.79 to 0.20 seconds. Test:
 \textbf{This changes what \flag{-O3} does in GCC for every program},
 unlike the Clang change, which is behind an option. Checked:
 all of GCC's C test suite (\texttt{make check-gcc}) against a build of
-the tree before the loop work, last on 5~January 2027 with all twenty
-patches: 216,390 passes, and the same 79 failures as without the loop
+the tree before the loop work, last on 5~January 2027 with all twenty-two
+patches: 216,395 passes, and the same 79 failures as without the loop
 work. Tests:
 \path{gcc.dg/tree-ssa/loop-interchange-fp-1.c} and \path{-2.c}. It is
 patch 0010 of the loop work and is \textbf{not in the packages} built on
@@ -2594,11 +2600,15 @@ GCC for small loops since 4~January 2027. If the inner loop would, after
 interchange, add up one element in order where it can be vectorized now,
 the loops are interchanged only if the inner loop as it is touches more
 pages than \flag{--param loop-interchange-tlb-entries=}$n$ (1536; 0 never
-refuses). PolyBench's syrk was 11 per cent slower without this rule; at
+refuses). On x86, \flag{-march=native} sets $n$ to three quarters of
+the second-level TLB of the processor, and
+\flag{--param loop-interchange-page-size=}$n$ (4096) is the size of a
+page for the count; with pages of 2~MB the interchange measured slower
+at every size. PolyBench's syrk was 11 per cent slower without this rule; at
 2.2 times its size interchange makes it 3 times faster, and the rule
 lets that through. The design document for loop nests has the
 measurements. Tests: \path{gcc.dg/tree-ssa/loop-interchange-tlb-1.c} to
-\path{-3.c}.
+\path{-4.c}.
 
 Tests of the test at run time:
 \path{gcc.dg/tree-ssa/loop-interchange-overlap-1.c} to \path{-3.c}.
@@ -3177,7 +3187,8 @@ Polyhedral optimization (Polly) & A loop nest whose innermost loop
   call functions are left out. Of the 15 PolyBench kernels it names as
   worth trying Polly is faster on 11 and the same on 4, and it names
   none of the 4 that Polly makes slower
-  (Section~\ref{sec:polly}). \\
+  (Section~\ref{sec:polly}). In a compiler built with Polly the advisor
+  asks it whether it can take the nest, and prints the answer. \\
 Loop unfolding & \flag{-floop-unfolding} would peel more iterations than
   are peeled without it, and the loop walks memory in steps and calls
   nothing. ``Cannot tell'' for other loops. \\

@@ -385,13 +385,58 @@ never refuses. With it syrk is left alone up to $N=1200$ and interchanged
 from $N=1800$, and syr2k is left alone at $N=400$ and interchanged from
 $N=800$. The number was set on one machine and two kernels.
 
+\subsubsection*{What the number depends on}
+
+Measured again on 5~January 2027, syrk at nine sizes with the
+interchange refused and forced (seconds, 1000 columns):
+
+\begin{center}
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+Rows & As written & Interchanged & Gain \\
+\midrule
+1000 & 0.218 & 0.255 & 0.85 \\
+1300 & 0.395 & 0.431 & 0.92 \\
+1500 & 0.572 & 0.575 & 1.00 \\
+1700 & 0.875 & 0.738 & 1.19 \\
+2100 & 2.066 & 1.127 & 1.83 \\
+2600 & 4.871 & 1.742 & 2.80 \\
+3000 & 8.140 & 2.335 & 3.49 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item \textbf{The turn is at 1,500 pages}, three quarters of the 2,048
+  entries for 4~KB pages that the second-level TLB of this processor
+  has. The default of 1536 is that.
+\item \textbf{It is the TLB and nothing else.} With pages of 2~MB the
+  loops as written are the faster at every size, and syrk with 3000
+  rows takes 2.12 seconds as written where it took 8.14. The pages were
+  asked for with
+\begin{lstlisting}
+GLIBC_TUNABLES=glibc.malloc.hugetlb=1 ./syrk
+\end{lstlisting}
+\item \textbf{The size of a page is a parameter now},
+  \flag{--param loop-interchange-page-size=}$n$, 4096 by default, for
+  machines and programs with larger pages.
+\item \textbf{On x86, \flag{-march=native} sets the number of pages}
+  to three quarters of the second-level TLB that the processor reports
+  (patch 0022). On this machine that is 1536 again.
+\item \textbf{On AArch64 the default stays}: GCC has no table of TLB
+  sizes for it, and there is no machine here to measure on.
+\item syr2k, which walks two columns, gains from 500 rows on (1.04
+  times; 1.7 times at 900). The rule counts its pages twice and still
+  refuses it up to 768 rows. That is left as it is.
+\end{itemize}
+
 \textbf{One difference from Clang:} this changes what \flag{-O3} does in
 GCC for every program; in Clang the pass is behind an option or a
 pragma.
 
 \textbf{Checked with all of GCC's C test suite} (\texttt{make
 check-gcc}), against a build of the same tree before any of the loop
-work, last on 5~January 2027 with all twenty patches: 216,390 passes
+work, last on 5~January 2027 with all twenty-two patches: 216,395 passes
 with the loop work and 216,242 without, the
 difference being the tests that the loop work adds. The failures are the
 same in both, 79 of them, in tests of debug information, of the x86
@@ -478,8 +523,14 @@ The loop advisor (\flag{-flto-loop-advisor}) names them, since
   cache; or every array is walked along its rows, so that there is no
   better order for Polly to find. Its tiling of such nests measured
   slower. These are printed with \flag{-mllvm -loop-advisor-all} only.
-\item Nests that call functions are left out. The advisor does not
-  check that Polly can take the nest.
+\item Nests whose innermost loops call functions are left out.
+\item \textbf{The advisor asks Polly} whether it can take the nest, in
+  a compiler built with Polly. The answer is printed: that it can take
+  the nest, that it can take loops inside it but not the outermost
+  loop, that it cannot (the verdict is then ``does not apply'', with
+  Polly's first reason), or that it cannot say at that point of the
+  compilation. Without Polly in the compiler the report says that the
+  pragma would do nothing there.
 \item For the inner loop of a triangle, whose count is not a constant,
   the most iterations it can have are taken.
 \end{itemize}
@@ -713,6 +764,53 @@ ways. The results are compared with \flag{-O0}.
   Clang and in 1,867 with GCC.
 \end{itemize}
 
+\subsubsection*{A script that measures the groupings}
+
+\path{fuse-group-search.py} (in \path{llvm/utils} of the LLVM fork and
+in \path{contrib} of the GCC fork; one script for both compilers) builds
+the program once for every grouping of a row of nests, runs each build,
+and prints the groupings from the fastest to the slowest. In the source
+the number of each group is a macro:
+
+\begin{lstlisting}
+#pragma loopopt fuse_group(FG1)
+for (...) ...                      /* nest 1 */
+#pragma loopopt fuse_group(FG2)
+for (...) ...                      /* nest 2 */
+\end{lstlisting}
+
+\begin{lstlisting}
+fuse-group-search.py --cpu 4 -- clang -O3 -march=native prog.c
+\end{lstlisting}
+
+\begin{itemize}
+\item Macros with one name and the numbers 1, 2, \ldots{} are one row; a
+  row of $n$ nests has $2^{n-1}$ groupings.
+\item Rows with different names are searched one after the other, and
+  the best grouping of each is then built together.
+\item What the program writes must be the same for every grouping.
+\item A grouping is chosen only if it is faster than the nests as
+  written by 2\%.
+\end{itemize}
+
+Four nests of $2500\times2500$ doubles through pointers, Clang:
+
+\begin{lstlisting}
+Row FA: 4 nests, 8 groupings
+     0.208 s  {1 2 3 4}  -32%
+     0.237 s  {1 2} {3 4}  -22%
+     0.238 s  {1} {2 3 4}  -22%
+     0.244 s  {1 2 3} {4}  -20%
+     0.260 s  {1} {2} {3 4}  -15%
+     0.274 s  {1} {2 3} {4}  -10%
+     0.281 s  {1 2} {3} {4}  -8%
+     0.305 s  {1} {2} {3} {4}  +0%  (as written)
+\end{lstlisting}
+
+GCC gives the same order for the first and the last (0.211 and 0.309
+seconds). A second row in the same program, two nests over arrays of
+32~KB, gains nothing from fusion, and the script leaves it as written.
+
 \subsubsection*{Inside another loop}
 
 The loops of a group can be inside another loop, a loop over time steps
@@ -735,11 +833,20 @@ for (t = 0; t < steps; t++) {
 \item \textbf{GCC} compares the ranges of one iteration of the loop
   around them. It did this from patch 0018 on; an earlier version of
   this document said that it did not.
-\item \textbf{Clang} (5~January 2027) compares the ranges of all the
-  iterations of the loops around them. It tells the fused loops that
-  their arrays are apart with alias scopes, which a later pass may use
-  for the loops around them as well, so the test has to hold for those.
+\item \textbf{Clang} (5~January 2027) does the same. It tells the
+  fused loops that their arrays are apart with alias scopes, which a
+  later pass may read as holding for the loops around them as well. So
+  where the nests use other addresses in each iteration of the loop
+  around them, the scopes are taken off again once the nests are fused;
+  where they use the same addresses in every iteration, as under a loop
+  over time steps, the scopes stay.
 \end{itemize}
+
+Ten blocks of rows, one block in each iteration of the loop around the
+three nests, with one array a block of rows above another, so that the
+arrays of one iteration are apart and those of different iterations are
+not: Clang 0.52 seconds as written and 0.39 fused, GCC 0.56 and 0.40,
+with the results of \flag{-O0}.
 
 The three nests above with 20 time steps, arrays of 68~MB:
 
@@ -938,7 +1045,7 @@ Tests, in GCC, all in \path{gcc.dg/tree-ssa/}:
 \item \path{loop-interchange-fp-1.c} and \path{loop-interchange-fp-2.c}
 \item \path{loop-interchange-overlap-1.c}, \path{-2.c} and \path{-3.c}
 \item \path{loop-interchange-start-1.c}
-\item \path{loop-interchange-tlb-1.c}, \path{-2.c} and \path{-3.c}
+\item \path{loop-interchange-tlb-1.c} to \path{-4.c}
 \item \path{loopopt-fuse-group-1.c} to \path{loopopt-fuse-group-4.c}
 \end{itemize}
 
@@ -953,18 +1060,17 @@ branch \texttt{loop-work} of \url{https://github.com/steleman/gcc-16.2.1}.
 \item \textbf{Times on AArch64.} Section~\ref{sec:aarch64} has results,
   instruction counts and modelled cache misses, from emulation. No
   program of this document has been timed on an AArch64 machine.
-\item \textbf{The advisor and Polly.} The advisor names the nests by
-  how they walk their arrays (Section~\ref{sec:advisor-polly}); it does
-  not ask Polly whether it can take them, and it misses the stencils
-  that Polly makes faster.
-\item \textbf{The search over groupings}, as a script.
-\item \textbf{GCC:} the number of pages below which it refuses an
-  interchange into a floating-point sum was set on one machine.
+\item \textbf{The advisor and Polly.} The advisor misses the stencils
+  that Polly makes faster: fdtd-2d is the one such kernel, next to two
+  stencils that Polly makes slower, and nothing in how they walk their
+  arrays tells them apart. And Polly's answer at link time is not
+  always what it does when it runs: for adi it cannot say, and it takes
+  the nest.
+\item \textbf{GCC's rule for the TLB} follows the processor on x86 only,
+  and was measured on one machine; for two columns it refuses some
+  interchanges that would gain up to a fifth.
 \item \textbf{Clang} has no such rule; its pass did not take syrk or
   syr2k.
-\item \textbf{Clang's test inside another loop} covers all the
-  iterations of the loops around the row, so arrays that overlap only
-  between different iterations send every iteration to the copies.
 \item \textbf{Rows whose length is known only at run time.} The
   dependence analysis cannot always tell the elements apart.
 \end{itemize}
