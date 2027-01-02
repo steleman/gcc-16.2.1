@@ -1,0 +1,153 @@
+From 4929654c33a36ae5394826ade76e39b48a9800d8 Mon Sep 17 00:00:00 2001
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Date: Sat, 2 Jan 2027 13:24:43 -0500
+Subject: [PATCH] tree-optimization: Fusing nests through one pointer: measure
+ the whole row
+
+The rule that lets two loop nests of a fusion group use one array
+through one pointer compared where the rows of the two references begin
+and left out how far the loops inside the nests go along them.  So it
+took a nest that reads the row above for one that reads the same row:
+
+  for (i) for (j) d[i * N + j] = b[(i - 1) * N + j + 1] ...;
+  for (i) for (j) b[i * N + j] = ...;
+
+and fused the two, and the first then read in iteration i what the
+second had written in iteration i - 1.  The results were wrong.
+
+What a reference uses in the first iteration of the nest is now taken
+with the loops inside the nest: the evolution without the step of the
+nest itself.
+
+Found with 4,000 generated programs of two to four loops or loop nests
+over four pointers that are apart or overlap in nine ways, with and
+without fusion groups; six of the first 600 gave wrong results, and
+none does now.
+
+gcc/ChangeLog:
+
+	* tree-loop-fuse.cc (row_of_first_iteration): New.
+	(row_through_pointer): Use it.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.dg/tree-ssa/loopopt-fuse-group-3.c: New test.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../gcc.dg/tree-ssa/loopopt-fuse-group-3.c    | 51 +++++++++++++++++++
+ gcc/tree-loop-fuse.cc                         | 32 +++++++++---
+ 2 files changed, 77 insertions(+), 6 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/tree-ssa/loopopt-fuse-group-3.c
+
+diff --git a/gcc/testsuite/gcc.dg/tree-ssa/loopopt-fuse-group-3.c b/gcc/testsuite/gcc.dg/tree-ssa/loopopt-fuse-group-3.c
+new file mode 100644
+index 000000000..d847ab895
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/tree-ssa/loopopt-fuse-group-3.c
+@@ -0,0 +1,51 @@
++/* Loop nests of one fusion group that must stay apart although their
++   arrays are apart: the first reads the row above the row that the second
++   writes in the same iteration, through the same pointer.  Fused, it would
++   read in iteration i what the second nest wrote in iteration i - 1.  */
++/* { dg-do run } */
++/* { dg-options "-O2 -fno-tree-vectorize -fdump-tree-lfuse-details" } */
++
++#define N 24
++
++__attribute__((noipa)) void
++kernel (double *a, double *b, double *d)
++{
++#pragma loopopt fuse_group(1)
++  for (long i = 1; i < N - 1; i++)
++    for (long j = 1; j < N - 1; j++)
++      d[i * N + j] = b[(i - 1) * N + j + 1] - a[(i + 1) * N + j] * 0.5;
++#pragma loopopt fuse_group(1)
++  for (long i = 1; i < N - 1; i++)
++    for (long j = 1; j < N - 1; j++)
++      b[i * N + j] = b[i * N + j + 1] - a[i * N + j] * 0.5;
++}
++
++__attribute__((noipa, optimize ("O0"))) void
++reference (double *a, double *b, double *d)
++{
++  for (long i = 1; i < N - 1; i++)
++    for (long j = 1; j < N - 1; j++)
++      d[i * N + j] = b[(i - 1) * N + j + 1] - a[(i + 1) * N + j] * 0.5;
++  for (long i = 1; i < N - 1; i++)
++    for (long j = 1; j < N - 1; j++)
++      b[i * N + j] = b[i * N + j + 1] - a[i * N + j] * 0.5;
++}
++
++static double x[2][3 * N * N];
++
++int
++main (void)
++{
++  for (int v = 0; v < 2; v++)
++    for (int i = 0; i < 3 * N * N; i++)
++      x[v][i] = ((i * 7) % 13) / 8.0;
++  kernel (x[0], x[0] + N * N, x[0] + 2 * N * N);
++  reference (x[1], x[1] + N * N, x[1] + 2 * N * N);
++  for (int i = 0; i < 3 * N * N; i++)
++    if (x[0][i] != x[1][i])
++      __builtin_abort ();
++  return 0;
++}
++
++/* { dg-final { scan-tree-dump-not "loops \[0-9\]+ and \[0-9\]+ fused" "lfuse" } } */
++/* { dg-final { scan-tree-dump-not "are versioned" "lfuse" } } */
+diff --git a/gcc/tree-loop-fuse.cc b/gcc/tree-loop-fuse.cc
+index 0a60bc0f3..2cf2965d2 100644
+--- a/gcc/tree-loop-fuse.cc
++++ b/gcc/tree-loop-fuse.cc
+@@ -391,10 +391,30 @@ apart_by_test (gimple *a, gimple *b)
+   return false;
+ }
+ 
+-/* REF of STMT is reached through a pointer that moves by a constant *STEP
+-   in each iteration of NEST, a loop with loops inside it: a row for each
+-   iteration.  *BASE is the pointer in the first iteration, and the bytes
+-   from *LOW up to *HIGH from it are what the loops inside use of a row.  */
++/* EV as it is in the first iteration of NEST: without what NEST adds in
++   each iteration, and with what the loops inside NEST add.  NULL_TREE if
++   it is not of that form.  */
++
++static tree
++row_of_first_iteration (tree ev, class loop *nest)
++{
++  if (TREE_CODE (ev) != POLYNOMIAL_CHREC)
++    return ev;
++  if (CHREC_VARIABLE (ev) == (unsigned) nest->num)
++    return tree_contains_chrecs (CHREC_LEFT (ev), NULL)
++	   ? NULL_TREE : CHREC_LEFT (ev);
++  if (TREE_CODE (CHREC_RIGHT (ev)) != INTEGER_CST
++      || !flow_loop_nested_p (nest, get_chrec_loop (ev)))
++    return NULL_TREE;
++  tree left = row_of_first_iteration (CHREC_LEFT (ev), nest);
++  return left ? build_polynomial_chrec (CHREC_VARIABLE (ev), left,
++					CHREC_RIGHT (ev)) : NULL_TREE;
++}
++
++/* REF in STMT, in the loop nest NEST, is through a pointer that moves by
++   the constant *STEP in each iteration of NEST.  Gives in *BASE, *LOW and
++   *HIGH what the first iteration of NEST, with the loops inside it, uses
++   through it: the bytes from *BASE + *LOW up to *BASE + *HIGH.  */
+ 
+ static bool
+ row_through_pointer (tree ref, gimple *stmt, class loop *nest, tree *base,
+@@ -419,9 +439,9 @@ row_through_pointer (tree ref, gimple *stmt, class loop *nest, tree *base,
+   if (!*step || TREE_CODE (*step) != INTEGER_CST || integer_zerop (*step)
+       || !tree_fits_shwi_p (*step))
+     return false;
+-  tree row = initial_condition_in_loop_num (ev, nest->num);
++  tree row = row_of_first_iteration (ev, nest);
+   tree first, last, base_first, base_last, off_first, off_last;
+-  if (!loop_nest_chrec_bounds (row, nest, &first, &last))
++  if (!row || !loop_nest_chrec_bounds (row, nest, &first, &last))
+     return false;
+   split_constant_offset (first, &base_first, &off_first);
+   split_constant_offset (last, &base_last, &off_last);
+-- 
+2.52.0
+

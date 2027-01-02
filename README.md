@@ -13,7 +13,7 @@ proposed to the GCC project.
 | Branch | Contents |
 |---|---|
 | `main` | The tarball, Fedora's patches, and the nine patches of the large code model series. The first set of RPMs (`lpic1`) was built from it. |
-| `loop-work` | `main` plus eighteen patches for loop optimizations: array remapping, loop fusion at link time, loop unfolding, three supporting options, `#pragma loopopt`, and loop interchange of the matrix product. The current RPMs (`lpic2.loop1`) are built from the first nine. |
+| `loop-work` | `main` plus nineteen patches for loop optimizations: array remapping, loop fusion at link time, loop unfolding, three supporting options, `#pragma loopopt`, and loop interchange of the matrix product. The current RPMs (`lpic2.loop1`) are built from the first nine. |
 | `research-docs` | The documents (LaTeX and PDF) that describe the loop work in GCC and LLVM. No source. |
 
 ## How `main` is built up
@@ -47,8 +47,8 @@ linker that implement the same sequences:
 
 ## The loop work on this branch
 
-This branch, `loop-work`, is `main` plus eighteen commits. The current RPMs
-are built from the first nine; the last nine (2 to 5 January 2027) are
+This branch, `loop-work`, is `main` plus nineteen commits. The current RPMs
+are built from the first nine; the last ten (2 to 5 January 2027) are
 not in them.
 
 | Option | What it does |
@@ -74,7 +74,9 @@ declared arrays whose rows the nests go through alike. Three nests of
 3000 x 3000 doubles: 0.50 s apart, 0.29 s fused. Nests whose arrays are
 reached through pointers (patch 0018) get a second version each and one
 test at run time in front of the group, and the copies run if two arrays
-overlap: 0.60 s apart, 0.41 s fused.
+overlap: 0.59 s apart, 0.41 s fused. Patch 0018 alone gives wrong
+results where one nest reads the row above the row that the next nest
+writes through the same pointer; patch 0019 corrects that, so take both.
 
 **Loop interchange of the matrix product** (patch 0010) needs no option:
 it changes the interchange pass that `-O3` already runs. The pass refused
@@ -101,7 +103,7 @@ more pages than `--param loop-interchange-tlb-entries` (1536). Without
 this rule PolyBench's syrk was 11 per cent slower; with it no kernel of
 the 30 is slower than without interchange.
 
-The eighteen commits are also in `loop-patches/` as patch files. The first
+The nineteen commits are also in `loop-patches/` as patch files. The first
 nine are in `rpm/loop-patches/` under the names that the spec file gives
 them.
 
