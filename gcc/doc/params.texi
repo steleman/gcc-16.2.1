@@ -995,6 +995,28 @@ The maximum number of stmts in a loop to be interchanged.
 @item loop-interchange-stride-ratio
 The minimum ratio between stride of two loops for interchange to be profitable.
 
+@paindex loop-interchange-max-overlap-checks
+@item loop-interchange-max-overlap-checks
+The maximum number of pairs of arrays that loop interchange, and the
+fusion of the loops of a fusion group, may test at run time for overlap;
+0 turns the tests off.
+
+@paindex loop-interchange-tlb-entries
+@item loop-interchange-tlb-entries
+Loop interchange that would make a floating-point sum of the inner loop
+is refused if the inner loop touches no more pages than this, since the
+loop as it is may be vectorized and its pages stay in the TLB.  0 never
+refuses.  The default is 1536; on x86, @option{-mtune=native} sets it
+to three quarters of the entries for 4 KB pages of the second-level TLB
+of the processor.
+
+@paindex loop-interchange-page-size
+@item loop-interchange-page-size
+The size in bytes of a page of memory, with which the pages that the
+inner loop touches are counted for @option{loop-interchange-tlb-entries}.
+The default is 4096.  With pages of 2 MB (transparent huge pages) the
+loops that the rule is about measured faster as they are at every size.
+
 @paindex min-insn-to-prefetch-ratio
 @item min-insn-to-prefetch-ratio
 The minimum ratio between the number of instructions and the

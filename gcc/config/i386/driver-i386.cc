@@ -337,6 +337,55 @@ detect_caches_cpuid4 (struct cache_desc *level1, struct cache_desc *level2,
     }
 }
 
+/* Returns the parameter for the number of pages that a loop may touch
+   before every access of it misses the TLB, which loop interchange asks
+   for: three quarters of the entries for 4 KB pages of the second-level
+   TLB for data, the rest being for the other pages of the program.  That
+   is where the measured gain of interchange began on a processor with
+   2,048 entries.  */
+
+static const char *
+detect_tlb (bool amd, unsigned max_level, unsigned max_ext_level)
+{
+  unsigned eax, ebx, ecx, edx;
+  unsigned entries = 0;
+
+  if (amd)
+    {
+      if (max_ext_level >= 0x80000006)
+	{
+	  __cpuid (0x80000006, eax, ebx, ecx, edx);
+	  entries = (ebx >> 16) & 0xfff;
+	}
+    }
+  else if (max_level >= 0x18)
+    {
+      unsigned last = 0;
+      for (unsigned sub = 0; sub <= last && sub < 64; sub++)
+	{
+	  __cpuid_count (0x18, sub, eax, ebx, ecx, edx);
+	  if (sub == 0)
+	    last = eax;
+	  unsigned type = edx & 0x1f;
+	  unsigned level = (edx >> 5) & 0x7;
+	  /* A TLB for data or for data and code, of the second level or
+	     above, that holds 4 KB pages.  A processor can have more than
+	     one such: they are counted together.  */
+	  if ((type != 1 && type != 3) || level < 2 || !(ebx & 1))
+	    continue;
+	  entries += (ebx >> 16) * ecx;
+	}
+    }
+
+  if (entries == 0)
+    return "";
+
+  char param[100];
+  snprintf (param, sizeof (param),
+	    "--param loop-interchange-tlb-entries=%u ", entries / 4 * 3);
+  return concat (param, NULL);
+}
+
 /* Returns the description of caches for an Intel processor.  */
 
 static const char *
@@ -450,6 +499,9 @@ const char *host_detect_local_cpu (int argc, const char **argv)
 	  cache = detect_caches_intel (xeon_mp, max_level,
 				       ext_level, &l2sizekb);
 	}
+      if (vendor == VENDOR_AMD || vendor == VENDOR_INTEL)
+	cache = concat (cache, detect_tlb (vendor == VENDOR_AMD, max_level,
+					   ext_level), NULL);
     }
 
   if (vendor == VENDOR_AMD)

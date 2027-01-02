@@ -449,6 +449,10 @@ The maximum number of pairs of arrays that loop interchange may test at run time
 Common Joined UInteger Var(param_loop_interchange_tlb_entries) Init(1536) Param Optimization
 The number of pages that the inner loop may touch for loop interchange to be refused where it would make a floating-point sum of the inner loop; 0 never refuses.
 
+-param=loop-interchange-page-size=
+Common Joined UInteger Var(param_loop_interchange_page_size) Init(4096) IntegerRange(1, 1073741824) Param Optimization
+The size in bytes of a page of memory, for counting the pages that the inner loop touches (see loop-interchange-tlb-entries).
+
 -param=loop-interchange-stride-ratio=
 Common Joined UInteger Var(param_loop_interchange_stride_ratio) Init(2) Param Optimization
 The minimum stride ratio for loop interchange to be profitable.

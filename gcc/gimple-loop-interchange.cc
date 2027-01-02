@@ -2059,7 +2059,11 @@ should_interchange_loops (unsigned i_idx, unsigned o_idx,
      loop as it is goes through more pages than the TLB holds: then every
      access of it misses.  Measured on PolyBench's syrk and syr2k, whose
      inner loops go down a column: interchange is up to 2.2 times slower
-     below some 1,500 pages and up to 5.6 times faster above.  */
+     below some 1,500 pages and up to 5.6 times faster above.  That is
+     three quarters of the 2,048 entries of the second-level TLB of the
+     machine it was measured on, which is what -mtune=native sets the
+     parameter to on x86.  With pages of 2 MB the same loops are never
+     faster interchanged: the size of a page is a parameter too.  */
   if (new_fp_recurrence_p && innermost_loops_p
       && param_loop_interchange_tlb_entries > 0 && deepest)
     {
@@ -2068,7 +2072,7 @@ should_interchange_loops (unsigned i_idx, unsigned o_idx,
 	niters = likely_max_stmt_executions_int (deepest);
       if (niters >= 0)
 	{
-	  const unsigned HOST_WIDE_INT page = 4096;
+	  const unsigned HOST_WIDE_INT page = param_loop_interchange_page_size;
 	  unsigned HOST_WIDE_INT pages = 0;
 	  for (i = 0; datarefs.iterate (i, &dr); ++i)
 	    {
