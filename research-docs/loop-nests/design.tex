@@ -21,7 +21,7 @@
 in LLVM and Clang, and in GCC}
 \author{Stefan Teleman \texttt{<stefan.teleman@gmail.com>} \and
 Claude Fable 5.2 (Anthropic)}
-\date{4 January 2027}
+\date{5 January 2027}
 
 \begin{document}
 \maketitle
@@ -555,8 +555,17 @@ Loop nests in a row: worth trying
 \item \textbf{GCC does the same} since 3~January 2027. Its fusion pass
   took innermost loops only; it now fuses the outer loops of two nests
   and then the loops inside them. For nests it takes declared arrays
-  whose rows the two nests go through alike (\texttt{x[i][j]}), not
-  arrays reached through pointers.
+  whose rows the two nests go through alike (\texttt{x[i][j]}).
+\item \textbf{GCC also takes arrays that are reached through pointers}
+  (5~January 2027). Nothing says that such arrays are apart, so the
+  nests of the group get a second version each, and one test in front of
+  them all compares the ranges of addresses that the nests use. If the
+  arrays are apart, the nests that are fused run; if two of them
+  overlap, the copies run, as the nests ran before.
+  \flag{--param loop-interchange-max-overlap-checks=}$n$ is the most
+  pairs of arrays that are tested, and 0 turns this off.
+\item \textbf{Clang does not:} its fusion pass leaves nests through
+  pointers apart.
 \end{itemize}
 
 \subsection{What was measured}
@@ -578,6 +587,27 @@ as written: \{1\} \{2\} \{3\}     & 0.49 & 0.50 \\
 \end{center}
 
 That is the order in which the advisor lists them.
+
+The same three nests with the four arrays passed as pointers
+(\texttt{a[i * N + j]}):
+
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Grouping & Clang, seconds & GCC, seconds \\
+\midrule
+as written: \{1\} \{2\} \{3\}     & 0.57 & 0.60 \\
+\{1 2\} \{3\}                       &      & 0.53 \\
+\{1\} \{2 3\}                       &      & 0.53 \\
+\{1 2 3\}                           & 0.57 & 0.41 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+With GCC the results are those of \flag{-O0} for arrays that are apart
+and for arrays that overlap in five ways: one a row below another, one a
+few elements into another, two the same, and two more. Clang leaves the
+nests apart, so its time does not change.
 
 \subsection{What of the paper is not done}
 
@@ -757,7 +787,7 @@ Tests, in GCC, all in \path{gcc.dg/tree-ssa/}:
 \item \path{loop-interchange-overlap-1.c}, \path{-2.c} and \path{-3.c}
 \item \path{loop-interchange-start-1.c}
 \item \path{loop-interchange-tlb-1.c}, \path{-2.c} and \path{-3.c}
-\item \path{loopopt-fuse-group-1.c}
+\item \path{loopopt-fuse-group-1.c} and \path{loopopt-fuse-group-2.c}
 \end{itemize}
 
 The LLVM work is on the branch \texttt{loop-advisor} of
@@ -774,11 +804,11 @@ branch \texttt{loop-work} of \url{https://github.com/steleman/gcc-16.2.1}.
 \item \textbf{The advisor and Polly.} The advisor does not say which
   nests to try \texttt{polyhedral} on.
 \item \textbf{The search over groupings}, as a script.
-\item \textbf{GCC:} fusion of nests whose arrays are reached through
-  pointers. The number of pages below which it refuses an interchange
-  into a floating-point sum was set on one machine.
+\item \textbf{GCC:} the number of pages below which it refuses an
+  interchange into a floating-point sum was set on one machine.
 \item \textbf{Clang} has no such rule; its pass did not take syrk or
-  syr2k.
+  syr2k. And it does not fuse loop nests whose arrays are reached
+  through pointers, which GCC now does.
 \item \textbf{Rows whose length is known only at run time.} The
   dependence analysis cannot always tell the elements apart.
 \end{itemize}

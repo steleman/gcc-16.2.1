@@ -23,7 +23,7 @@ the remainder of runtime-unrolled loops, array remapping,\\
 and loop fusion at link time}
 \author{Stefan Teleman \texttt{<stefan.teleman@gmail.com>} \and
 Claude Fable 5.2 (Anthropic)}
-\date{4 January 2027}
+\date{5 January 2027}
 
 \begin{document}
 \maketitle
@@ -1651,9 +1651,17 @@ by running each. Here the advisor lists the groupings
 \item The inner loops of two fused nests are fused in their turn.
 \item \textbf{GCC does the same} since 3~January 2027: its fusion pass
   now takes loop nests, for declared arrays whose rows the nests go
-  through alike; arrays reached through pointers are not fused. The
-  three nests below take 0.50, 0.42, 0.41 and 0.29 seconds with GCC.
-  Test: \path{gcc.dg/tree-ssa/loopopt-fuse-group-1.c}.
+  through alike. The three nests below take 0.50, 0.42, 0.41 and 0.29
+  seconds with GCC. Test:
+  \path{gcc.dg/tree-ssa/loopopt-fuse-group-1.c}.
+\item \textbf{Through pointers, in GCC only} (5~January 2027): nests
+  whose arrays are reached through pointers get a second version each,
+  and one test at run time in front of the group compares the ranges of
+  addresses; the fused nests run if the arrays are apart, the copies if
+  two overlap. The same three nests through pointers take 0.60 seconds
+  as written and 0.41 fused, with the results of \flag{-O0} also for
+  arrays that overlap. Clang leaves such nests apart. Test:
+  \path{gcc.dg/tree-ssa/loopopt-fuse-group-2.c}.
 \end{itemize}
 
 \textbf{Measured:} the three nests above, 3000 by 3000 \texttt{double},
