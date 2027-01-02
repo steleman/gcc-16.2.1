@@ -2063,7 +2063,13 @@ should_interchange_loops (unsigned i_idx, unsigned o_idx,
      three quarters of the 2,048 entries of the second-level TLB of the
      machine it was measured on, which is what -mtune=native sets the
      parameter to on x86.  With pages of 2 MB the same loops are never
-     faster interchanged: the size of a page is a parameter too.  */
+     faster interchanged: the size of a page is a parameter too.
+
+     All of that is so if the inner loop goes down one column.  If it goes
+     down two or more, in different arrays, it is not vectorized to any
+     gain as it is, and interchange measured faster at every size: 1.04
+     to 1.65 times below the pages that the TLB holds, 5 to 7 times
+     above.  Such a loop is not refused.  */
   if (new_fp_recurrence_p && innermost_loops_p
       && param_loop_interchange_tlb_entries > 0 && deepest)
     {
@@ -2073,7 +2079,14 @@ should_interchange_loops (unsigned i_idx, unsigned o_idx,
       if (niters >= 0)
 	{
 	  const unsigned HOST_WIDE_INT page = param_loop_interchange_page_size;
-	  unsigned HOST_WIDE_INT pages = 0;
+	  /* The arrays that the loop walks, each with the most pages that
+	     one reference to it touches, and whether that is down a
+	     column: in steps larger than what is read or written.  Two
+	     references to one array are there if the loop around this
+	     one was unrolled and jammed; they are to neighbouring columns,
+	     on the same pages, and the array counts once.  */
+	  struct walked { tree base; unsigned HOST_WIDE_INT pages; bool column; };
+	  auto_vec<walked, 8> arrays;
 	  for (i = 0; datarefs.iterate (i, &dr); ++i)
 	    {
 	      tree s = (*DR_ACCESS_STRIDE (dr))[i_idx];
@@ -2081,10 +2094,36 @@ should_interchange_loops (unsigned i_idx, unsigned o_idx,
 		continue;
 	      unsigned HOST_WIDE_INT step
 		= wi::abs (wi::to_widest (s)).to_uhwi ();
-	      pages += (step >= page ? (unsigned HOST_WIDE_INT) niters
-			: (unsigned HOST_WIDE_INT) niters * step / page);
+	      unsigned HOST_WIDE_INT n
+		= (step >= page ? (unsigned HOST_WIDE_INT) niters
+		   : (unsigned HOST_WIDE_INT) niters * step / page);
+	      tree size = TYPE_SIZE_UNIT (TREE_TYPE (DR_REF (dr)));
+	      bool column = (size && tree_fits_uhwi_p (size)
+			     && step > tree_to_uhwi (size));
+	      tree base = DR_BASE_OBJECT (dr);
+	      if (!base)
+		base = DR_BASE_ADDRESS (dr);
+	      walked *w = NULL;
+	      for (walked &other : arrays)
+		if (base && other.base && operand_equal_p (other.base, base, 0))
+		  w = &other;
+	      if (w)
+		{
+		  w->pages = MAX (w->pages, n);
+		  w->column |= column;
+		}
+	      else
+		arrays.safe_push ({ base, n, column });
 	    }
-	  if (pages <= (unsigned) param_loop_interchange_tlb_entries)
+	  unsigned HOST_WIDE_INT pages = 0;
+	  unsigned columns = 0;
+	  for (const walked &w : arrays)
+	    {
+	      pages += w.pages;
+	      columns += w.column;
+	    }
+	  if (columns <= 1
+	      && pages <= (unsigned) param_loop_interchange_tlb_entries)
 	    {
 	      if (dump_file && (dump_flags & TDF_DETAILS))
 		fprintf (dump_file, "Interchange would make the inner loop a "

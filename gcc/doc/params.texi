@@ -1004,8 +1004,10 @@ fusion of the loops of a fusion group, may test at run time for overlap;
 @paindex loop-interchange-tlb-entries
 @item loop-interchange-tlb-entries
 Loop interchange that would make a floating-point sum of the inner loop
-is refused if the inner loop touches no more pages than this, since the
-loop as it is may be vectorized and its pages stay in the TLB.  0 never
+is refused if the inner loop goes down one column and touches no more
+pages than this, since the loop as it is may be vectorized and its pages
+stay in the TLB.  An inner loop that goes down a column of two or more
+arrays is not refused.  0 never
 refuses.  The default is 1536; on x86, @option{-mtune=native} sets it
 to three quarters of the entries for 4 KB pages of the second-level TLB
 of the processor.
