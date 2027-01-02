@@ -391,10 +391,30 @@ apart_by_test (gimple *a, gimple *b)
   return false;
 }
 
-/* REF of STMT is reached through a pointer that moves by a constant *STEP
-   in each iteration of NEST, a loop with loops inside it: a row for each
-   iteration.  *BASE is the pointer in the first iteration, and the bytes
-   from *LOW up to *HIGH from it are what the loops inside use of a row.  */
+/* EV as it is in the first iteration of NEST: without what NEST adds in
+   each iteration, and with what the loops inside NEST add.  NULL_TREE if
+   it is not of that form.  */
+
+static tree
+row_of_first_iteration (tree ev, class loop *nest)
+{
+  if (TREE_CODE (ev) != POLYNOMIAL_CHREC)
+    return ev;
+  if (CHREC_VARIABLE (ev) == (unsigned) nest->num)
+    return tree_contains_chrecs (CHREC_LEFT (ev), NULL)
+	   ? NULL_TREE : CHREC_LEFT (ev);
+  if (TREE_CODE (CHREC_RIGHT (ev)) != INTEGER_CST
+      || !flow_loop_nested_p (nest, get_chrec_loop (ev)))
+    return NULL_TREE;
+  tree left = row_of_first_iteration (CHREC_LEFT (ev), nest);
+  return left ? build_polynomial_chrec (CHREC_VARIABLE (ev), left,
+					CHREC_RIGHT (ev)) : NULL_TREE;
+}
+
+/* REF in STMT, in the loop nest NEST, is through a pointer that moves by
+   the constant *STEP in each iteration of NEST.  Gives in *BASE, *LOW and
+   *HIGH what the first iteration of NEST, with the loops inside it, uses
+   through it: the bytes from *BASE + *LOW up to *BASE + *HIGH.  */
 
 static bool
 row_through_pointer (tree ref, gimple *stmt, class loop *nest, tree *base,
@@ -419,9 +439,9 @@ row_through_pointer (tree ref, gimple *stmt, class loop *nest, tree *base,
   if (!*step || TREE_CODE (*step) != INTEGER_CST || integer_zerop (*step)
       || !tree_fits_shwi_p (*step))
     return false;
-  tree row = initial_condition_in_loop_num (ev, nest->num);
+  tree row = row_of_first_iteration (ev, nest);
   tree first, last, base_first, base_last, off_first, off_last;
-  if (!loop_nest_chrec_bounds (row, nest, &first, &last))
+  if (!row || !loop_nest_chrec_bounds (row, nest, &first, &last))
     return false;
   split_constant_offset (first, &base_first, &off_first);
   split_constant_offset (last, &base_last, &off_last);
