@@ -18,7 +18,7 @@
 #pragma loopopt push remap	/* { dg-warning "cannot be given with 'push'" } */
 
 /* The items of Clang are accepted, and checked.  */
-#pragma loopopt push split nosplit polyhedral nopolyhedral unroll_remainder(table) unroll_min_trip(32)
+#pragma loopopt push split nosplit polyhedral nopolyhedral fuse_group(2) unroll_remainder(table) unroll_min_trip(32)
 #pragma loopopt pop
 #pragma loopopt unroll_remainder(ternary)	/* { dg-warning "expected 'unroll_remainder" } */
 #pragma loopopt unroll_min_trip(0)	/* { dg-warning "expected 'unroll_min_trip" } */

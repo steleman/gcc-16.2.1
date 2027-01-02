@@ -1139,7 +1139,7 @@ handle_pragma_target(cpp_reader *)
    The spelling is shared with Clang, so that a source file needs no
    #ifdef, and Clang's items are accepted and do nothing here:
    unroll_remainder(loop|chain|binary|table), unroll_min_trip(N), split,
-   nosplit, polyhedral, nopolyhedral.
+   nosplit, polyhedral, nopolyhedral, fuse_group(N).
 
    It is implemented for C.  */
 
@@ -1277,6 +1277,17 @@ handle_pragma_loopopt (cpp_reader *)
 	      warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
 			  "expected %<unroll_min_trip(N)%> with N a positive "
 			  "number; ignored");
+	      return;
+	    }
+	}
+      else if (!strcmp (name, "fuse_group"))
+	{
+	  /* Clang's.  */
+	  if (!number)
+	    {
+	      warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
+			  "expected %<fuse_group(N)%> with N a number; "
+			  "ignored");
 	      return;
 	    }
 	}
