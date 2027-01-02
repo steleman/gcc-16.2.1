@@ -1,0 +1,48 @@
+From c4fcc5e5704ec7d7c4befef77737f68e2dadd994 Mon Sep 17 00:00:00 2001
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Date: Sat, 2 Jan 2027 11:26:47 -0500
+Subject: [PATCH] testsuite: vect-alias-check-4.c expects the message of
+ -fruntime-overlap-check
+
+The vectorizer's message for a limit of 0 on run-time alias checks was
+reworded when -fruntime-overlap-check= was added: it names the option as
+well as the parameter.  The test still expected the old text and failed
+in six places; what the compiler does for it is unchanged.  Found by
+running all of check-gcc against a build of the tree before the loop
+work: this was the only difference (216,372 passes here, 216,242 there,
+the tests that the loop work adds being the rest).
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.dg/vect/vect-alias-check-4.c: Expect the new message.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ gcc/testsuite/gcc.dg/vect/vect-alias-check-4.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/gcc/testsuite/gcc.dg/vect/vect-alias-check-4.c b/gcc/testsuite/gcc.dg/vect/vect-alias-check-4.c
+index 750193e3c..ec867a594 100644
+--- a/gcc/testsuite/gcc.dg/vect/vect-alias-check-4.c
++++ b/gcc/testsuite/gcc.dg/vect/vect-alias-check-4.c
+@@ -16,7 +16,7 @@ f1 (int a[][N], int b[][N]) /* { dg-message "vectorized 0 loops in function" } *
+ {
+   for (int i = 0; i < N; ++i) /* { dg-missed "couldn't vectorize loop" } */
+     a[0][i] += b[0][i];
+-  /* { dg-message "will not create alias checks, as --param vect-max-version-for-alias-checks == 0" "" { target *-*-* } .-2 } */
++  /* { dg-message "will not create alias checks, as -fruntime-overlap-check= or --param vect-max-version-for-alias-checks is 0" "" { target *-*-* } .-2 } */
+ }
+ 
+ void
+@@ -24,7 +24,7 @@ f2 (union u *a, union u *b) /* { dg-message "vectorized 0 loops in function" } *
+ {
+   for (int i = 0; i < N; ++i) /* { dg-missed "couldn't vectorize loop" } */
+     a->f.b.a[i] += b->g.e.a[i];
+-  /* { dg-message "will not create alias checks, as --param vect-max-version-for-alias-checks == 0" "" { target *-*-* } .-2 } */
++  /* { dg-message "will not create alias checks, as -fruntime-overlap-check= or --param vect-max-version-for-alias-checks is 0" "" { target *-*-* } .-2 } */
+ }
+ 
+ void
+-- 
+2.52.0
+
