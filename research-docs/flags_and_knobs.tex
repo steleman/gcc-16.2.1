@@ -23,7 +23,7 @@ the remainder of runtime-unrolled loops, array remapping,\\
 and loop fusion at link time}
 \author{Stefan Teleman \texttt{<stefan.teleman@gmail.com>} \and
 Claude Fable 5.2 (Anthropic)}
-\date{3 January 2027}
+\date{4 January 2027}
 
 \begin{document}
 \maketitle
@@ -2558,9 +2558,21 @@ the nest is versioned when loops are about to be interchanged.
 tested (8); 0 turns it off. With it GCC takes 2mm in 0.29 seconds (1.28
 without interchange), 3mm in 0.42 (1.90), syr2k in 0.55 (1.88), doitgen
 in 0.07 (0.28), gemver in 0.006 (0.010) and mvt in 0.004 (0.010), with
-the arrays of \flag{-O0}. Two kernels are slower, because the test lets
-GCC's model of profit interchange a nest that is better left: syrk takes
-0.37 seconds (0.32) and lu 2.34 (2.25). Tests:
+the arrays of \flag{-O0}. No kernel of the 30 is slower than without
+interchange by more than the variation between runs.
+
+\textbf{An interchange that makes a floating-point sum} is refused by
+GCC for small loops since 4~January 2027. If the inner loop would, after
+interchange, add up one element in order where it can be vectorized now,
+the loops are interchanged only if the inner loop as it is touches more
+pages than \flag{--param loop-interchange-tlb-entries=}$n$ (1536; 0 never
+refuses). PolyBench's syrk was 11 per cent slower without this rule; at
+2.2 times its size interchange makes it 3 times faster, and the rule
+lets that through. The design document for loop nests has the
+measurements. Tests: \path{gcc.dg/tree-ssa/loop-interchange-tlb-1.c} to
+\path{-3.c}.
+
+Tests of the test at run time:
 \path{gcc.dg/tree-ssa/loop-interchange-overlap-1.c} to \path{-3.c}.
 
 \textbf{Checked:}

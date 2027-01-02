@@ -21,7 +21,7 @@
 in LLVM and Clang, and in GCC}
 \author{Stefan Teleman \texttt{<stefan.teleman@gmail.com>} \and
 Claude Fable 5.2 (Anthropic)}
-\date{3 January 2027}
+\date{4 January 2027}
 
 \begin{document}
 \maketitle
@@ -341,9 +341,6 @@ syr2k   & 1.88  & 0.55  & 1.88 \\
 doitgen & 0.28  & 0.07  & 0.41 \\
 gemver  & 0.010 & 0.006 & 0.007 \\
 mvt     & 0.010 & 0.004 & 0.005 \\
-\midrule
-syrk    & 0.32  & 0.37  & 0.33 \\
-lu      & 2.25  & 2.34  & 2.76 \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -351,13 +348,42 @@ lu      & 2.25  & 2.34  & 2.76 \\
 \begin{itemize}
 \item \textbf{GCC takes two kernels that Clang's pass does not:} syr2k
   and doitgen. Its pass and its model of profit are its own.
-\item \textbf{Below the line it is slower:} syrk by 15 per cent and lu
-  by 4. In both, the test at run time lets GCC's model interchange a
-  nest that is better left. With the test turned off by its parameter,
-  syrk takes 0.33 seconds again. The model was not changed.
-\item The other kernels of the fourteen that were timed are within 2 per
-  cent.
+\item \textbf{No kernel of the 30 is slower} than without interchange by
+  more than the variation between runs (5 per cent at most, in ludcmp,
+  where what is interchanged is in the part that is not timed).
 \end{itemize}
+
+\textbf{When interchange makes a floating-point sum} (4~January 2027).
+With the test at run time GCC at first interchanged syrk as well, and
+that kernel was 11 per cent slower. In syrk and syr2k the inner loop
+goes down a column of an array and can be vectorized; after interchange
+it adds up one element along a row, which without
+\flag{-fassociative-math} is done in order. Which is faster depends on
+the size. Interchange against none:
+
+\begin{center}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Kernel & $N=400$ & $N=800$ & $N=1200$ & $N=1800$ & $N=2600$ \\
+\midrule
+syrk  & 2.2 slower & 1.5 slower & 11\% slower & the same & 3.0 faster \\
+syr2k & 1.6 slower & 1.1 faster & 3.0 faster & 5.6 faster & \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+syr2k goes down two columns. In both kernels the turn is where the inner
+loop touches 1,500 to 2,000 pages, the size of this machine's
+second-level TLB: below it the column stays mapped and the vectorized
+loop wins, above it every access misses.
+
+GCC's model of profit now refuses an interchange of the innermost two
+loops that makes the inner loop such a sum, if the inner loop as it is
+touches no more pages than
+\flag{--param loop-interchange-tlb-entries=}$n$, 1536 by default; 0
+never refuses. With it syrk is left alone up to $N=1200$ and interchanged
+from $N=1800$, and syr2k is left alone at $N=400$ and interchanged from
+$N=800$. The number was set on one machine and two kernels.
 
 \textbf{One difference from Clang:} this changes what \flag{-O3} does in
 GCC for every program; in Clang the pass is behind an option or a
@@ -725,6 +751,7 @@ Tests, in GCC, all in \path{gcc.dg/tree-ssa/}:
 \item \path{loop-interchange-fp-1.c} and \path{loop-interchange-fp-2.c}
 \item \path{loop-interchange-overlap-1.c}, \path{-2.c} and \path{-3.c}
 \item \path{loop-interchange-start-1.c}
+\item \path{loop-interchange-tlb-1.c}, \path{-2.c} and \path{-3.c}
 \item \path{loopopt-fuse-group-1.c}
 \end{itemize}
 
@@ -743,8 +770,10 @@ branch \texttt{loop-work} of \url{https://github.com/steleman/gcc-16.2.1}.
   nests to try \texttt{polyhedral} on.
 \item \textbf{The search over groupings}, as a script.
 \item \textbf{GCC:} fusion of nests whose arrays are reached through
-  pointers; and its model of profit, which with the test at run time
-  interchanges two PolyBench nests that are better left (syrk, lu).
+  pointers. The number of pages below which it refuses an interchange
+  into a floating-point sum was set on one machine.
+\item \textbf{Clang} has no such rule; its pass did not take syrk or
+  syr2k.
 \item \textbf{Rows whose length is known only at run time.} The
   dependence analysis cannot always tell the elements apart.
 \item \textbf{The failing GCC test}
