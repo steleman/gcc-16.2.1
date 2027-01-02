@@ -1,0 +1,247 @@
+From 9a00183404670254d4bcbe429393611f3de4f4d9 Mon Sep 17 00:00:00 2001
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Date: Sat, 2 Jan 2027 10:31:49 -0500
+Subject: [PATCH] tree-optimization: Do not interchange into a floating-point
+ sum for few pages
+
+An interchange after which a floating-point value is added up in one
+place by the inner loop gives up what the loop can be now: vectorized,
+with its elements independent of one another.  Without
+-fassociative-math such a sum is done in order.  The profit model only
+saw the strides getting shorter.
+
+Whether that is worth it depends on how many pages the inner loop
+touches as it is.  PolyBench's syrk and syr2k, whose inner loops go down
+a column of an array and after interchange sum along a row, x86-64, -O3
+-march=native, one thread, interchange against none:
+
+  syrk   N=400   2.2 times slower     syr2k  N=400   1.6 times slower
+         N=800   1.5 times slower            N=800   1.1 times faster
+         N=1200  11 per cent slower          N=1200  3.0 times faster
+         N=1800  the same                    N=1800  5.6 times faster
+         N=2600  3.0 times faster
+
+syr2k goes down two columns.  In both the turn is at 1,500 to 2,000
+pages, the size of a second-level TLB: below it the column stays mapped
+and the vectorized loop wins; above it every access misses.
+
+The model now refuses an interchange of the innermost two loops that
+makes a written floating-point reference invariant in the inner loop,
+where it was not, if the inner loop touches no more pages than --param
+loop-interchange-tlb-entries, 1536 by default; 0 never refuses.  The
+pages are counted from the strides and the estimated number of
+iterations; if that is not known the interchange is not refused.
+
+With it syrk is left alone up to N=1200 and interchanged from N=1800,
+and syr2k is left alone at N=400 and interchanged from N=800.  All 30
+kernels of PolyBench, large data set: none is slower than without
+interchange by more than run-to-run variation, and the arrays are those
+of -O0.
+
+gcc/ChangeLog:
+
+	* params.opt (loop-interchange-tlb-entries): New.
+	* gimple-loop-interchange.cc (should_interchange_loops): Refuse an
+	interchange that makes the inner loop a floating-point sum if the
+	loop touches few pages.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.dg/tree-ssa/loop-interchange-tlb-1.c: New test.
+	* gcc.dg/tree-ssa/loop-interchange-tlb-2.c: New test.
+	* gcc.dg/tree-ssa/loop-interchange-tlb-3.c: New test.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ gcc/gimple-loop-interchange.cc                | 56 +++++++++++++++++++
+ gcc/params.opt                                |  4 ++
+ .../gcc.dg/tree-ssa/loop-interchange-tlb-1.c  | 23 ++++++++
+ .../gcc.dg/tree-ssa/loop-interchange-tlb-2.c  | 22 ++++++++
+ .../gcc.dg/tree-ssa/loop-interchange-tlb-3.c  | 20 +++++++
+ 5 files changed, 125 insertions(+)
+ create mode 100644 gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-tlb-1.c
+ create mode 100644 gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-tlb-2.c
+ create mode 100644 gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-tlb-3.c
+
+diff --git a/gcc/gimple-loop-interchange.cc b/gcc/gimple-loop-interchange.cc
+index 7114f6505..adca3122b 100644
+--- a/gcc/gimple-loop-interchange.cc
++++ b/gcc/gimple-loop-interchange.cc
+@@ -1931,6 +1931,11 @@ should_interchange_loops (unsigned i_idx, unsigned o_idx,
+   unsigned num_unresolved_drs = 0;
+   unsigned num_resolved_ok_drs = 0;
+   unsigned num_resolved_not_ok_drs = 0;
++  /* Whether interchange would make the inner loop add up a floating-point
++     value in one place, which cannot be vectorized without reassociation;
++     and the innermost loop of the nest.  */
++  bool new_fp_recurrence_p = false;
++  class loop *deepest = NULL;
+ 
+   if (dump_info_p && dump_file && (dump_flags & TDF_DETAILS))
+     fprintf (dump_file, "\nData ref strides:\n\tmem_ref:\t\tiloop\toloop\n");
+@@ -1940,6 +1945,19 @@ should_interchange_loops (unsigned i_idx, unsigned o_idx,
+       vec<tree> *stride = DR_ACCESS_STRIDE (dr);
+       tree iloop_stride = (*stride)[i_idx], oloop_stride = (*stride)[o_idx];
+ 
++      /* A statement that an earlier interchange of the nest removed, the
++	 store that a reduction started from, is in no block.  */
++      if (basic_block dr_bb = gimple_bb (DR_STMT (dr)))
++	if (!deepest
++	    || loop_depth (dr_bb->loop_father) > loop_depth (deepest))
++	  deepest = dr_bb->loop_father;
++      if (DR_IS_WRITE (dr)
++	  && FLOAT_TYPE_P (TREE_TYPE (DR_REF (dr)))
++	  && !flag_associative_math
++	  && !integer_zerop (iloop_stride)
++	  && integer_zerop (oloop_stride))
++	new_fp_recurrence_p = true;
++
+       bool subloop_stride_p = false;
+       /* Data ref can't be invariant or sequential access at current loop if
+ 	 its address changes with respect to any subloops.  */
+@@ -2023,6 +2041,44 @@ should_interchange_loops (unsigned i_idx, unsigned o_idx,
+   if (num_unresolved_drs != 0 || num_resolved_not_ok_drs != 0)
+     return false;
+ 
++  /* If interchange makes the inner loop a floating-point sum in one
++     place, the loop is no longer vectorized as it may be now, with its
++     elements independent of one another.  That is worth it only if the
++     loop as it is goes through more pages than the TLB holds: then every
++     access of it misses.  Measured on PolyBench's syrk and syr2k, whose
++     inner loops go down a column: interchange is up to 2.2 times slower
++     below some 1,500 pages and up to 5.6 times faster above.  */
++  if (new_fp_recurrence_p && innermost_loops_p
++      && param_loop_interchange_tlb_entries > 0 && deepest)
++    {
++      HOST_WIDE_INT niters = estimated_stmt_executions_int (deepest);
++      if (niters < 0)
++	niters = likely_max_stmt_executions_int (deepest);
++      if (niters >= 0)
++	{
++	  const unsigned HOST_WIDE_INT page = 4096;
++	  unsigned HOST_WIDE_INT pages = 0;
++	  for (i = 0; datarefs.iterate (i, &dr); ++i)
++	    {
++	      tree s = (*DR_ACCESS_STRIDE (dr))[i_idx];
++	      if (TREE_CODE (s) != INTEGER_CST || integer_zerop (s))
++		continue;
++	      unsigned HOST_WIDE_INT step
++		= wi::abs (wi::to_widest (s)).to_uhwi ();
++	      pages += (step >= page ? (unsigned HOST_WIDE_INT) niters
++			: (unsigned HOST_WIDE_INT) niters * step / page);
++	    }
++	  if (pages <= (unsigned) param_loop_interchange_tlb_entries)
++	    {
++	      if (dump_file && (dump_flags & TDF_DETAILS))
++		fprintf (dump_file, "Interchange would make the inner loop a "
++			 "floating-point sum, and the loop touches only "
++			 HOST_WIDE_INT_PRINT_UNSIGNED " pages\n", pages);
++	      return false;
++	    }
++	}
++    }
++
+   /* We use different stride comparison ratio for interchanging innermost
+      two loops or not.  The idea is to be conservative in interchange for
+      the innermost loops.  */
+diff --git a/gcc/params.opt b/gcc/params.opt
+index 99e7e0ae1..46ae68204 100644
+--- a/gcc/params.opt
++++ b/gcc/params.opt
+@@ -445,6 +445,10 @@ The maximum number of stmts in loop nest for loop interchange.
+ Common Joined UInteger Var(param_loop_interchange_max_overlap_checks) Init(8) Param Optimization
+ The maximum number of pairs of arrays that loop interchange may test at run time for overlap; 0 turns the tests off.
+ 
++-param=loop-interchange-tlb-entries=
++Common Joined UInteger Var(param_loop_interchange_tlb_entries) Init(1536) Param Optimization
++The number of pages that the inner loop may touch for loop interchange to be refused where it would make a floating-point sum of the inner loop; 0 never refuses.
++
+ -param=loop-interchange-stride-ratio=
+ Common Joined UInteger Var(param_loop_interchange_stride_ratio) Init(2) Param Optimization
+ The minimum stride ratio for loop interchange to be profitable.
+diff --git a/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-tlb-1.c b/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-tlb-1.c
+new file mode 100644
+index 000000000..edcf4119e
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-tlb-1.c
+@@ -0,0 +1,23 @@
++/* An interchange that would turn the inner loop into a floating-point sum
++   in one place, which cannot be vectorized without reassociation, is
++   refused if the inner loop as it is touches few pages: going down a
++   column of 300 rows costs little, and the loop can be vectorized.  */
++/* { dg-do compile } */
++/* { dg-options "-O2 -floop-interchange -fdump-tree-linterchange-details" } */
++/* { dg-require-effective-target size32plus } */
++
++#define N 300
++#define M 1000
++double a[N][M], c[N][N];
++
++void
++syrk (void)
++{
++  for (int i = 0; i < N; i++)
++    for (int k = 0; k < M; k++)
++      for (int j = 0; j < N; j++)
++	c[i][j] += a[i][k] * a[j][k];
++}
++
++/* { dg-final { scan-tree-dump "would make the inner loop a floating-point sum, and the loop touches only 300 pages" "linterchange" } } */
++/* { dg-final { scan-tree-dump-not "is interchanged" "linterchange" } } */
+diff --git a/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-tlb-2.c b/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-tlb-2.c
+new file mode 100644
+index 000000000..1442b7170
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-tlb-2.c
+@@ -0,0 +1,22 @@
++/* The same nest with a column of 4000 rows: every access of the inner
++   loop is on another page, more pages than a TLB holds, and the loops are
++   interchanged.  So they are for 300 rows with
++   --param loop-interchange-tlb-entries=0.  */
++/* { dg-do compile } */
++/* { dg-options "-O2 -floop-interchange -fdump-tree-linterchange-details" } */
++/* { dg-require-effective-target size32plus } */
++
++#define N 4000
++#define M 1000
++double a[N][M], c[N][N];
++
++void
++syrk (void)
++{
++  for (int i = 0; i < N; i++)
++    for (int k = 0; k < M; k++)
++      for (int j = 0; j < N; j++)
++	c[i][j] += a[i][k] * a[j][k];
++}
++
++/* { dg-final { scan-tree-dump-times "Loop_pair<outer:., inner:.> is interchanged" 1 "linterchange" } } */
+diff --git a/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-tlb-3.c b/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-tlb-3.c
+new file mode 100644
+index 000000000..dcac42353
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-tlb-3.c
+@@ -0,0 +1,20 @@
++/* The nest of loop-interchange-tlb-1.c with the rule turned off: the
++   loops are interchanged.  */
++/* { dg-do compile } */
++/* { dg-options "-O2 -floop-interchange --param loop-interchange-tlb-entries=0 -fdump-tree-linterchange-details" } */
++/* { dg-require-effective-target size32plus } */
++
++#define N 300
++#define M 1000
++double a[N][M], c[N][N];
++
++void
++syrk (void)
++{
++  for (int i = 0; i < N; i++)
++    for (int k = 0; k < M; k++)
++      for (int j = 0; j < N; j++)
++	c[i][j] += a[i][k] * a[j][k];
++}
++
++/* { dg-final { scan-tree-dump-times "Loop_pair<outer:., inner:.> is interchanged" 1 "linterchange" } } */
+-- 
+2.52.0
+
