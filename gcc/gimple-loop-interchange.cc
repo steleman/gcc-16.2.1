@@ -41,6 +41,10 @@ along with GCC; see the file COPYING3.  If not see
 #include "tree-ssa-dce.h"
 #include "tree-data-ref.h"
 #include "tree-vectorizer.h"
+#include "tree-chrec.h"
+#include "cfghooks.h"
+#include "tree-into-ssa.h"
+#include "tree-cfg.h"
 
 /* This pass performs loop interchange: for example, the loop nest
 
@@ -137,6 +141,15 @@ typedef struct reduction
   /* If reduction is finally stored to memory, this is the stored memory
      reference.  */
   tree fini_ref;
+  /* The reduction is stored to memory in every iteration of its loop, by
+     CONSUMER, and not once after it; LCSSA_PHI is null.  That is what is
+     left where the store could not be moved out of the loop because the
+     memory may be that of another reference.  */
+  bool store_in_loop;
+  /* With STORE_IN_LOOP and a constant INIT: the store of INIT to the same
+     memory in the outer loop, in front of the inner loop, if there is
+     one.  It is not needed once the reduction is undone.  */
+  gimple *start_store;
   enum reduction_type type;
 } *reduction_p;
 
@@ -283,7 +296,8 @@ loop_cand::find_reduction_by_stmt (gimple *stmt)
 
   for (unsigned i = 0; m_reductions.iterate (i, &re); ++i)
     if ((phi != NULL && phi == re->lcssa_phi)
-	|| (stmt == re->producer || stmt == re->consumer))
+	|| (stmt == re->producer || stmt == re->consumer)
+	|| (re->start_store != NULL && stmt == re->start_store))
       return re;
 
   return NULL;
@@ -433,7 +447,29 @@ loop_cand::classify_simple_reduction (reduction_p re)
     return;
 
   /* Check how reduction variable is used.  */
-  consumer = single_use_in_loop (PHI_RESULT (re->lcssa_phi), m_outer);
+  if (re->store_in_loop)
+    {
+      /* Stored in every iteration.  If it starts from a constant, the
+	 outer loop may store that constant to the same memory first.  */
+      consumer = re->consumer;
+      if (!re->init_ref && gimple_store_p (consumer))
+	{
+	  basic_block bb = loop_preheader_edge (m_loop)->src;
+	  for (gimple_stmt_iterator gsi = gsi_start_bb (bb);
+	       !gsi_end_p (gsi); gsi_next (&gsi))
+	    {
+	      gimple *stmt = gsi_stmt (gsi);
+	      if (gimple_assign_single_p (stmt)
+		  && gimple_store_p (stmt)
+		  && operand_equal_p (gimple_assign_lhs (stmt),
+				      gimple_get_lhs (consumer), 0)
+		  && operand_equal_p (gimple_assign_rhs1 (stmt), re->init, 0))
+		re->start_store = stmt;
+	    }
+	}
+    }
+  else
+    consumer = single_use_in_loop (PHI_RESULT (re->lcssa_phi), m_outer);
   if (!consumer
       || !gimple_store_p (consumer))
     return;
@@ -467,7 +503,7 @@ loop_cand::analyze_iloop_reduction_var (tree var)
   tree init = PHI_ARG_DEF_FROM_EDGE (phi, loop_preheader_edge (m_loop));
   tree next = PHI_ARG_DEF_FROM_EDGE (phi, loop_latch_edge (m_loop));
   reduction_p re;
-  gimple *stmt, *next_def, *single_use = NULL;
+  gimple *stmt, *next_def, *single_use = NULL, *store_in_loop = NULL;
   use_operand_p use_p;
   imm_use_iterator iterator;
 
@@ -553,13 +589,23 @@ loop_cand::analyze_iloop_reduction_var (tree var)
 
       if (use_phi != NULL
 	  && lcssa_phi == NULL
+	  && store_in_loop == NULL
 	  && gimple_bb (stmt) == m_exit->dest
 	  && PHI_ARG_DEF_FROM_EDGE (use_phi, m_exit) == next)
 	lcssa_phi = use_phi;
+      /* Or it is stored in every iteration, where it is computed.  */
+      else if (use_phi == NULL
+	       && lcssa_phi == NULL
+	       && store_in_loop == NULL
+	       && gimple_assign_single_p (stmt)
+	       && gimple_store_p (stmt)
+	       && gimple_assign_rhs1 (stmt) == next
+	       && gimple_bb (stmt) == gimple_bb (next_def))
+	store_in_loop = stmt;
       else
 	return false;
     }
-  if (!lcssa_phi)
+  if (!lcssa_phi && !store_in_loop)
     return false;
 
   re = XCNEW (struct reduction);
@@ -568,6 +614,11 @@ loop_cand::analyze_iloop_reduction_var (tree var)
   re->next = next;
   re->phi = phi;
   re->lcssa_phi = lcssa_phi;
+  if (store_in_loop)
+    {
+      re->store_in_loop = true;
+      re->consumer = store_in_loop;
+    }
 
   classify_simple_reduction (re);
 
@@ -804,7 +855,8 @@ loop_cand::analyze_lcssa_phis (void)
    records and returns them via STMTS.  */
 
 static void
-find_deps_in_bb_for_stmt (gimple_seq *stmts, basic_block bb, gimple *consumer)
+find_deps_in_bb_for_stmt (gimple_seq *stmts, basic_block bb, gimple *consumer,
+			  tree skip = NULL_TREE)
 {
   auto_vec<gimple *, 4> worklist;
   use_operand_p use_p;
@@ -823,6 +875,10 @@ find_deps_in_bb_for_stmt (gimple_seq *stmts, basic_block bb, gimple *consumer)
       stmt = worklist.pop ();
       FOR_EACH_SSA_USE_OPERAND (use_p, stmt, iter, SSA_OP_USE)
 	{
+	  /* SKIP is what CONSUMER stores, where only its address is
+	     wanted.  */
+	  if (stmt == consumer && USE_FROM_PTR (use_p) == skip)
+	    continue;
 	  def_stmt = SSA_NAME_DEF_STMT (USE_FROM_PTR (use_p));
 
 	  if (is_a <gphi *> (def_stmt)
@@ -901,7 +957,11 @@ loop_cand::undo_simple_reduction (reduction_p re, bitmap dce_seeds)
   else
     {
       /* Find all stmts on which expression "MEM_REF[idx]" depends.  */
-      find_deps_in_bb_for_stmt (&stmts, gimple_bb (re->consumer), re->consumer);
+      find_deps_in_bb_for_stmt (&stmts, gimple_bb (re->consumer), re->consumer,
+				re->store_in_loop ? re->next : NULL_TREE);
+      /* If the consumer is in the header of the loop itself, what was
+	 taken out of that block may be where TO pointed.  */
+      to = gsi_after_labels (m_loop->header);
       /* Because we generate new stmt loading from the MEM_REF to TMP.  */
       tree cond, tmp = copy_ssa_name (re->var);
       stmt = gimple_build_assign (tmp, re->init_ref);
@@ -928,6 +988,22 @@ loop_cand::undo_simple_reduction (reduction_p re, bitmap dce_seeds)
 	SET_USE (use_p, new_var);
 
       update_stmt (stmt);
+    }
+
+  /* The consumer is in the inner loop already if the reduction is stored
+     in every iteration.  What the outer loop stored for it to start from
+     is stored by the first iteration now.  */
+  if (re->store_in_loop)
+    {
+      if (re->start_store)
+	{
+	  gimple_stmt_iterator gsi = gsi_for_stmt (re->start_store);
+	  unlink_stmt_vdef (re->start_store);
+	  gsi_remove (&gsi, true);
+	  release_defs (re->start_store);
+	}
+      bitmap_set_bit (dce_seeds, SSA_NAME_VERSION (re->var));
+      return;
     }
 
   /* Move consumer stmt into inner loop, just after reduction next's def.  */
@@ -962,6 +1038,243 @@ free_data_refs_with_aux (vec<data_reference_p> datarefs)
   free_data_refs (datarefs);
 }
 
+/* Arrays that are not known to be apart.
+
+   A loop nest whose arrays are reached through pointers has data
+   references of which nothing is known: a store through one pointer may
+   be a store to what another points to.  Such a nest could not be
+   interchanged.  Where the range of addresses that the nest uses of each
+   array can be computed in front of it, the dependence is taken as absent
+   and the pair of arrays is recorded here.  If loops are then interchanged,
+   the nest is versioned: a test in front compares the ranges, and a copy
+   of the nest as it was runs if two of them overlap.  */
+
+struct overlap_base
+{
+  tree base;		/* What tells one array from another.  */
+  tree low, high;	/* The first address used, and the one past the last.  */
+};
+
+static vec<overlap_base> overlap_bases;
+static vec<std::pair<unsigned, unsigned> > overlap_pairs;
+
+/* The least and the greatest value of CHREC in the loop nest NEST, as
+   expressions that do not change in it.  False if they are not known:
+   CHREC must be built of evolutions in loops of NEST with constant steps
+   and with numbers of iterations that do not change in NEST.  */
+
+static bool
+chrec_bounds (tree chrec, class loop *nest, tree *low, tree *high)
+{
+  if (chrec == chrec_dont_know || chrec_contains_undetermined (chrec))
+    return false;
+  if (!tree_contains_chrecs (chrec, NULL))
+    {
+      if (!expr_invariant_in_loop_p (nest, chrec))
+	return false;
+      *low = *high = chrec;
+      return true;
+    }
+  if (TREE_CODE (chrec) != POLYNOMIAL_CHREC)
+    return false;
+  class loop *loop = get_chrec_loop (chrec);
+  if (loop != nest && !flow_loop_nested_p (nest, loop))
+    return false;
+  tree step = CHREC_RIGHT (chrec);
+  if (TREE_CODE (step) != INTEGER_CST)
+    return false;
+  tree niter = number_of_latch_executions (loop);
+  if (niter == chrec_dont_know || chrec_contains_undetermined (niter)
+      || tree_contains_chrecs (niter, NULL)
+      || !expr_invariant_in_loop_p (nest, niter))
+    return false;
+  tree type = TREE_TYPE (chrec);
+  tree step_type = POINTER_TYPE_P (type) ? sizetype : type;
+  tree first = CHREC_LEFT (chrec);
+  tree last
+    = chrec_fold_plus (type, first,
+		       fold_build2 (MULT_EXPR, step_type,
+				    fold_convert (step_type, niter),
+				    fold_convert (step_type, step)));
+  /* A step downwards is a large unsigned number.  */
+  bool down = tree_int_cst_sign_bit (step);
+  tree unused;
+  return (chrec_bounds (down ? last : first, nest, low, &unused)
+	  && chrec_bounds (down ? first : last, nest, &unused, high));
+}
+
+/* The array that DR is in and the range of addresses that it uses of it
+   in the loop nest NEST.  */
+
+static bool
+overlap_range (data_reference_p dr, class loop *nest, overlap_base *range)
+{
+  tree mem = DR_REF (dr);
+  while (handled_component_p (mem))
+    mem = TREE_OPERAND (mem, 0);
+  tree size = TYPE_SIZE_UNIT (TREE_TYPE (mem));
+  if (!size || TREE_CODE (size) != INTEGER_CST)
+    return false;
+  tree low, high;
+  if (DECL_P (mem))
+    {
+      /* A declared array: all of it.  */
+      low = high = range->base = build_fold_addr_expr (mem);
+    }
+  else if (TREE_CODE (mem) == MEM_REF)
+    {
+      /* Through a pointer: the values that the pointer takes, and from
+	 each the extent of what it points to.  */
+      class loop *loop = gimple_bb (DR_STMT (dr))->loop_father;
+      tree ptr = TREE_OPERAND (mem, 0);
+      tree ev = analyze_scalar_evolution (loop, ptr);
+      ev = instantiate_scev (loop_preheader_edge (nest), loop, ev);
+      if (!chrec_bounds (ev, nest, &low, &high))
+	return false;
+      tree start = initial_condition (ev), offset;
+      STRIP_NOPS (start);
+      split_constant_offset (start, &range->base, &offset);
+      STRIP_NOPS (range->base);
+      if (!POINTER_TYPE_P (TREE_TYPE (range->base)))
+	return false;
+      tree memoff = fold_convert (sizetype, TREE_OPERAND (mem, 1));
+      low = fold_build_pointer_plus (low, memoff);
+      high = fold_build_pointer_plus (high, memoff);
+    }
+  else
+    return false;
+  range->low = fold_convert (ptr_type_node, low);
+  range->high = fold_convert (ptr_type_node,
+			      fold_build_pointer_plus (high, size));
+  return true;
+}
+
+/* A and B have a dependence of which nothing is known.  If they are in
+   different arrays whose ranges in NEST can be computed, records the pair
+   for a test at run time and returns true.  */
+
+static bool
+record_overlap_check (data_reference_p a, data_reference_p b,
+		      class loop *nest)
+{
+  if (param_loop_interchange_max_overlap_checks == 0)
+    return false;
+  overlap_base ra, rb;
+  if (!overlap_range (a, nest, &ra) || !overlap_range (b, nest, &rb)
+      || operand_equal_p (ra.base, rb.base, 0))
+    {
+      if (dump_file && (dump_flags & TDF_DETAILS))
+	{
+	  fprintf (dump_file, "No test for overlap at run time for ");
+	  print_generic_expr (dump_file, DR_REF (a));
+	  fprintf (dump_file, " and ");
+	  print_generic_expr (dump_file, DR_REF (b));
+	  fprintf (dump_file, ": the range of one in the nest is not "
+		   "known, or they are in one array\n");
+	}
+      return false;
+    }
+  unsigned idx[2];
+  overlap_base *r[2] = { &ra, &rb };
+  for (int k = 0; k < 2; ++k)
+    {
+      unsigned i;
+      for (i = 0; i < overlap_bases.length (); ++i)
+	if (operand_equal_p (overlap_bases[i].base, r[k]->base, 0))
+	  break;
+      if (i == overlap_bases.length ())
+	overlap_bases.safe_push (*r[k]);
+      else
+	{
+	  overlap_bases[i].low = fold_build2 (MIN_EXPR, ptr_type_node,
+					      overlap_bases[i].low, r[k]->low);
+	  overlap_bases[i].high = fold_build2 (MAX_EXPR, ptr_type_node,
+					       overlap_bases[i].high,
+					       r[k]->high);
+	}
+      idx[k] = i;
+    }
+  std::pair<unsigned, unsigned> pair (MIN (idx[0], idx[1]),
+				      MAX (idx[0], idx[1]));
+  if (!overlap_pairs.contains (pair))
+    {
+      if (overlap_pairs.length ()
+	  >= (unsigned) param_loop_interchange_max_overlap_checks)
+	return false;
+      overlap_pairs.safe_push (pair);
+    }
+  return true;
+}
+
+/* Loops of the nest of OUTER are about to be interchanged on the strength
+   of arrays being apart that are not known to be: makes a copy of the
+   nest and puts the test of the ranges in front, so that the copy runs if
+   two arrays overlap.  False if that cannot be done.  */
+
+static bool
+version_nest_for_overlap (class loop *outer)
+{
+  tree cond = NULL_TREE;
+  for (auto &p : overlap_pairs)
+    {
+      overlap_base &a = overlap_bases[p.first], &b = overlap_bases[p.second];
+      tree apart
+	= fold_build2 (TRUTH_OR_EXPR, boolean_type_node,
+		       fold_build2 (LE_EXPR, boolean_type_node, a.high, b.low),
+		       fold_build2 (LE_EXPR, boolean_type_node, b.high, a.low));
+      cond = (cond ? fold_build2 (TRUTH_AND_EXPR, boolean_type_node, cond,
+				  apart) : apart);
+    }
+  gimple_seq stmts = NULL;
+  cond = force_gimple_operand_1 (unshare_expr (cond), &stmts, is_gimple_val,
+				 NULL_TREE);
+  profile_probability prob
+    = profile_probability::guessed_always ().apply_scale (9, 10);
+  basic_block cond_bb;
+  initialize_original_copy_tables ();
+  class loop *copy = loop_version (outer, cond, &cond_bb, prob,
+				   prob.invert (), prob, prob.invert (), true);
+  free_original_copy_tables ();
+  if (!copy)
+    return false;
+  if (stmts)
+    {
+      gimple_stmt_iterator gsi = gsi_last_bb (cond_bb);
+      gsi_insert_seq_before (&gsi, stmts, GSI_SAME_STMT);
+    }
+  /* The copy stays as it is.  */
+  for (class loop *l = copy; l; l = l->inner)
+    l->loopopt = ((l->loopopt & ~LOOPOPT_INTERCHANGE)
+		  | LOOPOPT_NOINTERCHANGE);
+
+  /* The two versions leave to one block.  The nest gets an exit block of
+     its own again, with the values that leave it.  */
+  edge exit = single_exit (outer);
+  basic_block merge = exit->dest;
+  if (EDGE_COUNT (merge->preds) >= 2)
+    {
+      basic_block new_exit = split_edge (exit);
+      edge e = single_succ_edge (new_exit);
+      for (gphi_iterator gsi = gsi_start_phis (merge); !gsi_end_p (gsi);
+	   gsi_next (&gsi))
+	{
+	  gphi *phi = gsi.phi ();
+	  tree arg = PHI_ARG_DEF_FROM_EDGE (phi, e);
+	  tree res = copy_ssa_name (PHI_RESULT (phi));
+	  gphi *new_phi = create_phi_node (res, new_exit);
+	  add_phi_arg (new_phi, arg, single_pred_edge (new_exit),
+		       UNKNOWN_LOCATION);
+	  SET_PHI_ARG_DEF (phi, e->dest_idx, res);
+	}
+    }
+  update_ssa (TODO_update_ssa_no_phi);
+  if (dump_file && (dump_flags & TDF_DETAILS))
+    fprintf (dump_file, "Loop nest <%d> is versioned: %u pairs of arrays "
+	     "are tested for overlap at run time, loop <%d> is the copy\n",
+	     outer->num, overlap_pairs.length (), copy->num);
+  return true;
+}
+
 /* Class for loop interchange transformation.  */
 
 class tree_loop_interchange
@@ -972,6 +1285,7 @@ public:
       m_dce_seeds (BITMAP_ALLOC (NULL)) { }
   ~tree_loop_interchange () { BITMAP_FREE (m_dce_seeds); }
   bool interchange (vec<data_reference_p>, vec<ddr_p>);
+  bool interchange_1 (vec<data_reference_p>, vec<ddr_p>, bool);
 
 private:
   void update_data_info (unsigned, unsigned, vec<data_reference_p>, vec<ddr_p>);
@@ -1626,6 +1940,23 @@ bool
 tree_loop_interchange::interchange (vec<data_reference_p> datarefs,
 				    vec<ddr_p> ddrs)
 {
+  /* If the dependences rest on arrays being apart that are tested at run
+     time, the nest is versioned first, and only if loops will in fact be
+     interchanged.  */
+  if (!overlap_pairs.is_empty ()
+      && (!interchange_1 (datarefs, ddrs, true)
+	  || !version_nest_for_overlap (m_loop_nest[0])))
+    return false;
+  return interchange_1 (datarefs, ddrs, false);
+}
+
+/* Does the work of interchange; if DRY_RUN, only says whether any loops
+   would be interchanged.  */
+
+bool
+tree_loop_interchange::interchange_1 (vec<data_reference_p> datarefs,
+				      vec<ddr_p> ddrs, bool dry_run)
+{
   dump_user_location_t loc = find_loop_location (m_loop_nest[0]);
   bool changed_p = false;
   /* In each iteration we try to interchange I-th loop with (I+1)-th loop.
@@ -1672,6 +2003,8 @@ tree_loop_interchange::interchange (vec<data_reference_p> datarefs,
 				    (unsigned) stmt_cost,
 				    iloop.m_loop->inner == NULL))
 	{
+	  if (dry_run)
+	    return true;
 	  if (dump_file && (dump_flags & TDF_DETAILS))
 	    fprintf (dump_file,
 		     "Loop_pair<outer:%d, inner:%d> is interchanged\n\n",
@@ -1892,6 +2225,8 @@ tree_loop_interchange_compute_ddrs (vec<loop_p> loop_nest,
 {
   struct data_reference *a, *b;
   class loop *innermost = loop_nest.last ();
+  overlap_bases.truncate (0);
+  overlap_pairs.truncate (0);
 
   for (unsigned i = 0; datarefs.iterate (i, &a); ++i)
     {
@@ -1908,6 +2243,13 @@ tree_loop_interchange_compute_ddrs (vec<loop_p> loop_nest,
 	    ddrs->safe_push (ddr);
 	    compute_affine_dependence (ddr, loop_nest[0]);
 
+	    /* Nothing is known of the dependence, but the two are in
+	       different arrays whose ranges can be compared at run time:
+	       there is none if loops are interchanged.  */
+	    if (DDR_ARE_DEPENDENT (ddr) == chrec_dont_know
+		&& record_overlap_check (a, b, loop_nest[0]))
+	      DDR_ARE_DEPENDENT (ddr) = chrec_known;
+
 	    /* Give up if ddr is unknown dependence or classic direct vector
 	       is not available.  */
 	    if (DDR_ARE_DEPENDENT (ddr) == chrec_dont_know
@@ -1919,6 +2261,15 @@ tree_loop_interchange_compute_ddrs (vec<loop_p> loop_nest,
 	       no dependence here because the data reference need to be moved
 	       into inner loop during interchange.  */
 	    if (a_outer_p && b_outer_p
+		&& operand_equal_p (DR_REF (a), DR_REF (b), 0))
+	      continue;
+	    /* The same for a load or a store in the outer loop of what the
+	       inner loop stores in every iteration: a reduction whose store
+	       was left in the loop, with the load or the store that it
+	       starts from.  If it is not that, the loops are not
+	       interchanged.  */
+	    if (a_outer_p != b_outer_p
+		&& DR_IS_WRITE (a_outer_p ? b : a)
 		&& operand_equal_p (DR_REF (a), DR_REF (b), 0))
 	      continue;
 	    if (DDR_ARE_DEPENDENT (ddr) != chrec_known

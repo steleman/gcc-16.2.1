@@ -1,5 +1,7 @@
+/* Without the test at run time for arrays that may overlap: p may point
+   into b.  With it, see loop-interchange-overlap-3.c.  */
 /* { dg-do compile } */
-/* { dg-options "-O2 -floop-interchange -fdump-tree-linterchange-details" } */
+/* { dg-options "-O2 -floop-interchange --param loop-interchange-max-overlap-checks=0 -fdump-tree-linterchange-details" } */
 /* { dg-require-effective-target size20plus } */
 /* { dg-skip-if "too big data segment" { visium-*-* } } */
 

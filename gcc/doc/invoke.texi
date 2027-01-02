@@ -15222,6 +15222,14 @@ for (int i = 0; i < N; i++)
     for (int j = 0; j < N; j++)
       c[i][j] = c[i][j] + a[i][k]*b[k][j];
 @end smallexample
+Where the arrays are reached through pointers, of which it is not known
+whether they overlap, the loops are interchanged in a version of the loop
+nest that runs if a test at run time finds the ranges of addresses that
+the nest uses of each array to be apart; a copy of the nest as it was runs
+otherwise.  @option{--param loop-interchange-max-overlap-checks=@var{n}}
+is the most pairs of arrays that are tested, 8 by default; 0 turns the
+test off.
+
 This flag is enabled by default at @option{-O3}.
 It is also enabled by @option{-fprofile-use} and @option{-fauto-profile}.
 
