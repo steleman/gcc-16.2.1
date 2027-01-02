@@ -1,0 +1,183 @@
+From ba4ec3fb7fb7894b538f7498d73c82b2d88a6453 Mon Sep 17 00:00:00 2001
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Date: Sat, 2 Jan 2027 14:58:54 -0500
+Subject: [PATCH] tree-optimization: Fusing through pointers: a loop that is
+ not taken leaves no tests
+
+When the loops of a fusion group are gathered for one test at run time,
+each further loop of the group is tried in its turn.  A loop that could
+not be fused with all the loops gathered so far was left out, but the
+tests that had been noted for it stayed: its arrays were tested too,
+and the ranges of arrays of the loops that were taken had been widened
+by its references.
+
+Those ranges can use what is computed between the loops, which is moved
+in front only for loops that are taken.  Inside another loop whose
+counter is in the subscripts that is a product like t * N, and the test
+in front of the first loop then used a value that is defined after it:
+verify_ssa failed.
+
+The tests are now put back as they were when a loop is not taken.
+
+Loops of a group inside another loop were fused through pointers before
+this: the test stands in front of the first of them, inside the loop
+around them, and compares the ranges of one iteration of it.  Three
+nests of 3000 x 3000 doubles over four arrays inside a loop of 20 time
+steps, x86-64, -O3 -march=native, one thread: 0.59 s as written, 0.52 s
+and 0.53 s with two fused, 0.41 s with all three.
+
+Found with 4,000 generated programs of two to four loops or loop nests
+over four pointers that are apart or overlap in nine ways, six in ten
+of them inside a loop whose counter is in some subscripts: 35 stopped
+with the internal error, and none does now; all give the results of
+-O0.  All of check-gcc: 216,390 passes, and the failures of the tree
+before the loop work.
+
+gcc/ChangeLog:
+
+	* tree-loop-fuse.cc (fuse_loops): Put the ranges and the pairs
+	back when a further loop of the group is not taken.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.dg/tree-ssa/loopopt-fuse-group-4.c: New test.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../gcc.dg/tree-ssa/loopopt-fuse-group-4.c    | 78 +++++++++++++++++++
+ gcc/tree-loop-fuse.cc                         | 26 +++++--
+ 2 files changed, 97 insertions(+), 7 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/tree-ssa/loopopt-fuse-group-4.c
+
+diff --git a/gcc/testsuite/gcc.dg/tree-ssa/loopopt-fuse-group-4.c b/gcc/testsuite/gcc.dg/tree-ssa/loopopt-fuse-group-4.c
+new file mode 100644
+index 000000000..95d3da5a0
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/tree-ssa/loopopt-fuse-group-4.c
+@@ -0,0 +1,78 @@
++/* Loop nests of one fusion group inside another loop, with arrays reached
++   through pointers.  The first two are fused behind a test at run time
++   that stands inside the loop around them.  The third cannot be fused with
++   them: its subscripts move with the loop around the nests, by a product
++   that is computed after the first two nests, and the test in front of the
++   first nest must not use it.  */
++/* { dg-do run } */
++/* { dg-options "-O2 -fno-tree-vectorize -fdump-tree-lfuse-details" } */
++
++#define N 40
++
++__attribute__((noipa)) void
++kernel (double *a, double *b, double *c, double *d)
++{
++  for (long t = 0; t < 3; t++)
++    {
++#pragma loopopt fuse_group(1)
++      for (long i = 1; i < N - 1; i++)
++	for (long j = 1; j < N - 1; j++)
++	  d[i * N + j] = a[i * N + j] - a[(i + 1) * N + j] * 0.5 + 1.0;
++#pragma loopopt fuse_group(1)
++      for (long i = 1; i < N - 1; i++)
++	for (long j = 1; j < N - 1; j++)
++	  b[i * N + j] = b[i * N + j - 1] + d[i * N + j] * 0.5 + 2.0;
++#pragma loopopt fuse_group(1)
++      for (long i = 1; i < N - 1; i++)
++	for (long j = 1; j < N - 1; j++)
++	  c[i * N + j + t * N]
++	    = a[i * N + j + t * N] * d[(i + 1) * N + j + t * N] * 0.5 + 3.0;
++    }
++}
++
++__attribute__((noipa, optimize ("O0"))) void
++reference (double *a, double *b, double *c, double *d)
++{
++  for (long t = 0; t < 3; t++)
++    {
++      for (long i = 1; i < N - 1; i++)
++	for (long j = 1; j < N - 1; j++)
++	  d[i * N + j] = a[i * N + j] - a[(i + 1) * N + j] * 0.5 + 1.0;
++      for (long i = 1; i < N - 1; i++)
++	for (long j = 1; j < N - 1; j++)
++	  b[i * N + j] = b[i * N + j - 1] + d[i * N + j] * 0.5 + 2.0;
++      for (long i = 1; i < N - 1; i++)
++	for (long j = 1; j < N - 1; j++)
++	  c[i * N + j + t * N]
++	    = a[i * N + j + t * N] * d[(i + 1) * N + j + t * N] * 0.5 + 3.0;
++    }
++}
++
++static double x[2][6 * N * N];
++
++int
++main (void)
++{
++  /* Apart, and overlapping in three ways.  */
++  static const long at[4][4] = { { 0, 1, 2, 3 }, { 0, 0, 1, 2 },
++				 { 0, 1, 1, 2 }, { 2, 1, 0, 1 } };
++  for (int w = 0; w < 4; w++)
++    {
++      for (int v = 0; v < 2; v++)
++	for (int i = 0; i < 6 * N * N; i++)
++	  x[v][i] = ((i * 7) % 13) / 8.0 + 0.125;
++      kernel (x[0] + at[w][0] * N * N, x[0] + at[w][1] * N * N,
++	      x[0] + at[w][2] * N * N + (w == 3 ? 8 : 0),
++	      x[0] + at[w][3] * N * N);
++      reference (x[1] + at[w][0] * N * N, x[1] + at[w][1] * N * N,
++		 x[1] + at[w][2] * N * N + (w == 3 ? 8 : 0),
++		 x[1] + at[w][3] * N * N);
++      for (int i = 0; i < 6 * N * N; i++)
++	if (x[0][i] != x[1][i])
++	  __builtin_abort ();
++    }
++  return 0;
++}
++
++/* { dg-final { scan-tree-dump-times "2 loops from loop \[0-9\]+ on are versioned" 1 "lfuse" } } */
++/* { dg-final { scan-tree-dump-times "loops \[0-9\]+ and \[0-9\]+ fused" 2 "lfuse" } } */
+diff --git a/gcc/tree-loop-fuse.cc b/gcc/tree-loop-fuse.cc
+index 2cf2965d2..ab2ad85fb 100644
+--- a/gcc/tree-loop-fuse.cc
++++ b/gcc/tree-loop-fuse.cc
+@@ -1039,13 +1039,19 @@ fuse_loops (function *fun, bool only_groups)
+ 		  fuse_loop more;
+ 		  auto_vec<basic_block> gap;
+ 		  class loop *after = next_loop (chain.last (), &gap);
+-		  if (!after || kept_apart_p (after)
+-		      || fuse_group (after) != fuse_group (loop)
+-		      || !analyze (after, &more)
+-		      || !can_fuse (chain.last (), more, gap, &ranges, &pairs))
+-		    break;
++		  /* A loop that is not taken leaves no tests behind: they
++		     would be of what is computed after the loops that are
++		     taken.  */
++		  auto_vec<fuse_range> ranges_before;
++		  auto_vec<std::pair<unsigned, unsigned> > pairs_before;
++		  ranges_before.safe_splice (ranges);
++		  pairs_before.safe_splice (pairs);
++		  bool fits = (after && !kept_apart_p (after)
++			       && fuse_group (after) == fuse_group (loop)
++			       && analyze (after, &more)
++			       && can_fuse (chain.last (), more, gap, &ranges,
++					    &pairs));
+ 		  /* And with the loops further in front.  */
+-		  bool fits = true;
+ 		  for (unsigned k = 0; fits && k + 1 < chain.length (); ++k)
+ 		    {
+ 		      auto_vec<gimple *> mems;
+@@ -1056,7 +1062,13 @@ fuse_loops (function *fun, bool only_groups)
+ 						&pairs));
+ 		    }
+ 		  if (!fits)
+-		    break;
++		    {
++		      ranges.truncate (0);
++		      ranges.safe_splice (ranges_before);
++		      pairs.truncate (0);
++		      pairs.safe_splice (pairs_before);
++		      break;
++		    }
+ 		  chain.safe_push (more);
+ 		  moved.safe_splice (gap);
+ 		}
+-- 
+2.52.0
+
