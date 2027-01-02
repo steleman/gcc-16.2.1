@@ -462,6 +462,66 @@ With \flag{-mllvm -polly} and \texttt{nopolyhedral} on its loop nest,
 floyd-warshall takes 7.85 seconds, as without Polly. Polly's own 1,132
 tests pass with the change.
 
+\subsection{Which nests to put the pragma on}
+\label{sec:advisor-polly}
+
+The loop advisor (\flag{-flto-loop-advisor}) names them, since
+5~January 2027, under the heading ``Polyhedral optimization (Polly)''.
+
+\begin{itemize}
+\item \textbf{Worth trying:} an innermost loop of the nest walks an
+  array in steps of a cache line or more, down a column, and the
+  longest such walk covers more than the second-level cache.
+\item \textbf{Cannot tell:} the walk is between the two caches, or its
+  length is not known.
+\item \textbf{Not worth trying:} the columns fit in the first-level
+  cache; or every array is walked along its rows, so that there is no
+  better order for Polly to find. Its tiling of such nests measured
+  slower. These are printed with \flag{-mllvm -loop-advisor-all} only.
+\item Nests that call functions are left out. The advisor does not
+  check that Polly can take the nest.
+\item For the inner loop of a triangle, whose count is not a constant,
+  the most iterations it can have are taken.
+\end{itemize}
+
+What it says of the 30 kernels of PolyBench, against the measured times
+of \flag{-mllvm -polly} (LARGE, x86-64, one thread; faster and slower
+mean by a fifth or more):
+
+\begin{center}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+The advisor says & Kernels & Polly faster & The same & Polly slower \\
+\midrule
+worth trying     & 15 & 11 & 4 & 0 \\
+cannot tell      &  3 &  2 & 1 & 0 \\
+nothing          & 12 &  5 & 3 & 4 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item \textbf{No kernel that Polly makes slower is named:}
+  floyd-warshall (12 times slower), gemm, heat-3d and jacobi-2d all walk
+  their arrays along the rows.
+\item \textbf{Named and faster:} 2mm, 3mm, adi, correlation, covariance,
+  gemver, lu, mvt, symm, syr2k, syrk; doitgen and trmm as ``cannot
+  tell''.
+\item \textbf{Named and no faster:} cholesky, deriche, gramschmidt,
+  ludcmp, and nussinov as ``cannot tell''. Polly changes their times by
+  4\% at most.
+\item \textbf{Faster and not named:} fdtd-2d (0.77 to 0.57 seconds), a
+  stencil, and four kernels that take a few milliseconds.
+\end{itemize}
+
+A product of two $2000\times2000$ matrices written in the order
+$i, j, k$ is named; it takes 13.59 seconds as written, 2.72 with the
+pragma and 2.12 with \flag{-floop-interchange}.
+
+\begin{lstlisting}
+clang -O3 -march=native -flto -fuse-ld=lld -flto-loop-advisor=report.txt ...
+\end{lstlisting}
+
 \subsection{Why there is no tiling pass of our own}
 
 \begin{itemize}
@@ -893,8 +953,10 @@ branch \texttt{loop-work} of \url{https://github.com/steleman/gcc-16.2.1}.
 \item \textbf{Times on AArch64.} Section~\ref{sec:aarch64} has results,
   instruction counts and modelled cache misses, from emulation. No
   program of this document has been timed on an AArch64 machine.
-\item \textbf{The advisor and Polly.} The advisor does not say which
-  nests to try \texttt{polyhedral} on.
+\item \textbf{The advisor and Polly.} The advisor names the nests by
+  how they walk their arrays (Section~\ref{sec:advisor-polly}); it does
+  not ask Polly whether it can take them, and it misses the stencils
+  that Polly makes faster.
 \item \textbf{The search over groupings}, as a script.
 \item \textbf{GCC:} the number of pages below which it refuses an
   interchange into a floating-point sum was set on one machine.

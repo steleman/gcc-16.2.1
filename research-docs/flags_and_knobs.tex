@@ -3168,6 +3168,16 @@ Loop nests in a row & Up to four loop nests of a function follow one
   first-level cache; cannot tell if a count or an extent is not a
   constant. The dependences are not checked
   (Section~\ref{sec:fuse-group}). \\
+Polyhedral optimization (Polly) & A loop nest whose innermost loop
+  walks an array in steps of a cache line or more, down a column. Worth
+  trying if the longest such walk covers more than the second-level
+  cache; not worth trying if it fits in the first-level cache, or if
+  every array is walked along its rows (printed with
+  \flag{-loop-advisor-all} only); cannot tell in between. Nests that
+  call functions are left out. Of the 15 PolyBench kernels it names as
+  worth trying Polly is faster on 11 and the same on 4, and it names
+  none of the 4 that Polly makes slower
+  (Section~\ref{sec:polly}). \\
 Loop unfolding & \flag{-floop-unfolding} would peel more iterations than
   are peeled without it, and the loop walks memory in steps and calls
   nothing. ``Cannot tell'' for other loops. \\
