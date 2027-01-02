@@ -318,32 +318,53 @@ tested (8); 0 turns it off. With pointers GCC leaves the store of the sum
 in the inner loop, a form that its pass did not know; it does now, with
 the sum starting from what the element holds or from a constant.
 
-PolyBench, large data set, seconds; the arrays are those of \flag{-O0}:
+\textbf{A start that is computed} (3~January 2027): the sum that begins
+with \texttt{d[i][j] *= beta} in front of the loop. GCC does not
+distribute the nest as Clang does. It moves the load and what is
+computed from it into the inner loop, where the start is taken in the
+first iteration and what the element holds in the others, as it already
+did for a start that is a constant. Declared arrays, 1024 by 1024: 0.79
+to 0.20 seconds. A nest whose start is used for something else as well
+is left.
+
+PolyBench, large data set, seconds, best of three; the arrays are those
+of \flag{-O0}:
 
 \begin{center}
 \begin{tabular}{@{}lrrr@{}}
 \toprule
 Kernel & GCC, no interchange & GCC now & Clang, interchange \\
 \midrule
-3mm    & 1.91  & 0.42  & 0.35 \\
-2mm    & 1.28  & 0.87  & 0.21 \\
-gemver & 0.011 & 0.005 & 0.007 \\
-mvt    & 0.010 & 0.004 & 0.005 \\
+2mm     & 1.28  & 0.29  & 0.21 \\
+3mm     & 1.90  & 0.42  & 0.35 \\
+syr2k   & 1.88  & 0.55  & 1.88 \\
+doitgen & 0.28  & 0.07  & 0.41 \\
+gemver  & 0.010 & 0.006 & 0.007 \\
+mvt     & 0.010 & 0.004 & 0.005 \\
+\midrule
+syrk    & 0.32  & 0.37  & 0.33 \\
+lu      & 2.25  & 2.34  & 2.76 \\
 \bottomrule
 \end{tabular}
 \end{center}
 
-\textbf{Two differences from Clang:}
-
 \begin{itemize}
-\item This changes what \flag{-O3} does in GCC for every program; in
-  Clang the pass is behind an option or a pragma.
-\item GCC does not take \texttt{d[i][j] *= beta} in front of the loop.
-  That is the second nest of 2mm, and why GCC gains less there.
+\item \textbf{GCC takes two kernels that Clang's pass does not:} syr2k
+  and doitgen. Its pass and its model of profit are its own.
+\item \textbf{Below the line it is slower:} syrk by 15 per cent and lu
+  by 4. In both, the test at run time lets GCC's model interchange a
+  nest that is better left. With the test turned off by its parameter,
+  syrk takes 0.33 seconds again. The model was not changed.
+\item The other kernels of the fourteen that were timed are within 2 per
+  cent.
 \end{itemize}
 
+\textbf{One difference from Clang:} this changes what \flag{-O3} does in
+GCC for every program; in Clang the pass is behind an option or a
+pragma.
+
 Checked with GCC's \path{execute.exp}, \path{tree-ssa.exp},
-\path{vect.exp}, \path{ipa.exp} and \path{lto.exp}: 47,665 passes; the
+\path{vect.exp}, \path{ipa.exp} and \path{lto.exp}: 47,670 passes; the
 only failures, those of \path{gcc.dg/vect/vect-alias-check-4.c}, are
 there without the changes. A program that calls the products with
 arrays that overlap in five ways gives the results of \flag{-O0}. None
@@ -703,6 +724,7 @@ Tests, in GCC, all in \path{gcc.dg/tree-ssa/}:
 \begin{itemize}
 \item \path{loop-interchange-fp-1.c} and \path{loop-interchange-fp-2.c}
 \item \path{loop-interchange-overlap-1.c}, \path{-2.c} and \path{-3.c}
+\item \path{loop-interchange-start-1.c}
 \item \path{loopopt-fuse-group-1.c}
 \end{itemize}
 
@@ -720,9 +742,9 @@ branch \texttt{loop-work} of \url{https://github.com/steleman/gcc-16.2.1}.
 \item \textbf{The advisor and Polly.} The advisor does not say which
   nests to try \texttt{polyhedral} on.
 \item \textbf{The search over groupings}, as a script.
-\item \textbf{GCC:} the start that is computed
-  (\texttt{d[i][j] *= beta}), and fusion of nests whose arrays are
-  reached through pointers.
+\item \textbf{GCC:} fusion of nests whose arrays are reached through
+  pointers; and its model of profit, which with the test at run time
+  interchanges two PolyBench nests that are better left (syrk, lu).
 \item \textbf{Rows whose length is known only at run time.} The
   dependence analysis cannot always tell the elements apart.
 \item \textbf{The failing GCC test}

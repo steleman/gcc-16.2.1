@@ -2463,8 +2463,14 @@ product in every form. Two causes, both changed on 2~January 2027:
 \end{itemize}
 
 With that, \texttt{c[i][j] += ...}, \texttt{c[i][j] = 0} in front of the
-loop, and the scalar sum take 0.17 seconds where they took 0.78. The form
-with \texttt{d[i][j] *= beta} in front is still not taken by GCC.
+loop, and the scalar sum take 0.17 seconds where they took 0.78.
+
+\textbf{The form with \texttt{d[i][j] *= beta} in front} is taken since
+3~January 2027. GCC does not distribute the nest: it moves the load and
+what is computed from it into the inner loop, where the start is taken
+in the first iteration, as it did for a start that is a constant. 1024
+by 1024: 0.79 to 0.20 seconds. Test:
+\path{gcc.dg/tree-ssa/loop-interchange-start-1.c}.
 
 \textbf{This changes what \flag{-O3} does in GCC for every program},
 unlike the Clang change, which is behind an option. Checked:
@@ -2549,11 +2555,12 @@ the full table is in Section~\ref{sec:polly}.
 \textbf{In GCC} (3~January 2027) the interchange pass has the same test:
 the nest is versioned when loops are about to be interchanged.
 \flag{--param loop-interchange-max-overlap-checks=}$n$ is the most pairs
-tested (8); 0 turns it off. With it GCC takes 3mm in 0.42 seconds (1.91
-without interchange), 2mm in 0.87 (1.28), gemver in 0.005 (0.011) and
-mvt in 0.004 (0.010), with the arrays of \flag{-O0}. It gains less than
-Clang on 2mm because it does not take the nest that starts from
-\texttt{D[i][j] *= beta}. Tests:
+tested (8); 0 turns it off. With it GCC takes 2mm in 0.29 seconds (1.28
+without interchange), 3mm in 0.42 (1.90), syr2k in 0.55 (1.88), doitgen
+in 0.07 (0.28), gemver in 0.006 (0.010) and mvt in 0.004 (0.010), with
+the arrays of \flag{-O0}. Two kernels are slower, because the test lets
+GCC's model of profit interchange a nest that is better left: syrk takes
+0.37 seconds (0.32) and lu 2.34 (2.25). Tests:
 \path{gcc.dg/tree-ssa/loop-interchange-overlap-1.c} to \path{-3.c}.
 
 \textbf{Checked:}
