@@ -1039,13 +1039,19 @@ fuse_loops (function *fun, bool only_groups)
 		  fuse_loop more;
 		  auto_vec<basic_block> gap;
 		  class loop *after = next_loop (chain.last (), &gap);
-		  if (!after || kept_apart_p (after)
-		      || fuse_group (after) != fuse_group (loop)
-		      || !analyze (after, &more)
-		      || !can_fuse (chain.last (), more, gap, &ranges, &pairs))
-		    break;
+		  /* A loop that is not taken leaves no tests behind: they
+		     would be of what is computed after the loops that are
+		     taken.  */
+		  auto_vec<fuse_range> ranges_before;
+		  auto_vec<std::pair<unsigned, unsigned> > pairs_before;
+		  ranges_before.safe_splice (ranges);
+		  pairs_before.safe_splice (pairs);
+		  bool fits = (after && !kept_apart_p (after)
+			       && fuse_group (after) == fuse_group (loop)
+			       && analyze (after, &more)
+			       && can_fuse (chain.last (), more, gap, &ranges,
+					    &pairs));
 		  /* And with the loops further in front.  */
-		  bool fits = true;
 		  for (unsigned k = 0; fits && k + 1 < chain.length (); ++k)
 		    {
 		      auto_vec<gimple *> mems;
@@ -1056,7 +1062,13 @@ fuse_loops (function *fun, bool only_groups)
 						&pairs));
 		    }
 		  if (!fits)
-		    break;
+		    {
+		      ranges.truncate (0);
+		      ranges.safe_splice (ranges_before);
+		      pairs.truncate (0);
+		      pairs.safe_splice (pairs_before);
+		      break;
+		    }
 		  chain.safe_push (more);
 		  moved.safe_splice (gap);
 		}
