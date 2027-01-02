@@ -10827,7 +10827,8 @@ items cannot be given with @code{push}.
 
 The spelling is shared with Clang, and the items that only Clang acts on
 are accepted and ignored: @code{unroll_remainder(@var{layout})},
-@code{unroll_min_trip(@var{n})}, @code{split} and @code{nosplit}.  A
+@code{unroll_min_trip(@var{n})}, @code{split}, @code{nosplit},
+@code{polyhedral} and @code{nopolyhedral}.  A
 pragma that is not understood is ignored with a warning
 (@option{-Wpragmas}).
 

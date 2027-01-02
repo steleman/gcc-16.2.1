@@ -1139,7 +1139,7 @@ handle_pragma_target(cpp_reader *)
    The spelling is shared with Clang, so that a source file needs no
    #ifdef, and Clang's items are accepted and do nothing here:
    unroll_remainder(loop|chain|binary|table), unroll_min_trip(N), split,
-   nosplit.
+   nosplit, polyhedral, nopolyhedral.
 
    It is implemented for C.  */
 
@@ -1311,7 +1311,9 @@ handle_pragma_loopopt (cpp_reader *)
 	    }
 	  info.remap = name[0] == 'r' ? 1 : 2;
 	}
-      else if (!strcmp (name, "split") || !strcmp (name, "nosplit"))
+      else if (!strcmp (name, "split") || !strcmp (name, "nosplit")
+	       || !strcmp (name, "polyhedral")
+	       || !strcmp (name, "nopolyhedral"))
 	/* Clang's.  */
 	;
       else
