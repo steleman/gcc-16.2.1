@@ -2474,9 +2474,9 @@ by 1024: 0.79 to 0.20 seconds. Test:
 
 \textbf{This changes what \flag{-O3} does in GCC for every program},
 unlike the Clang change, which is behind an option. Checked:
-\path{execute.exp}, \path{tree-ssa.exp} and \path{vect.exp}, 44,956
-passes; the six failures, all of \path{gcc.dg/vect/vect-alias-check-4.c},
-are there without the change. Tests:
+all of GCC's C test suite (\texttt{make check-gcc}) against a build of
+the tree before the loop work, on 4~January 2027: 216,372 passes, and
+the same 79 failures as without the loop work. Tests:
 \path{gcc.dg/tree-ssa/loop-interchange-fp-1.c} and \path{-2.c}. It is
 patch 0010 of the loop work and is \textbf{not in the packages} built on
 2~January 2027.

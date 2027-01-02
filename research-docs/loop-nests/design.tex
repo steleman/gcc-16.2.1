@@ -389,10 +389,15 @@ $N=800$. The number was set on one machine and two kernels.
 GCC for every program; in Clang the pass is behind an option or a
 pragma.
 
-Checked with GCC's \path{execute.exp}, \path{tree-ssa.exp},
-\path{vect.exp}, \path{ipa.exp} and \path{lto.exp}: 47,670 passes; the
-only failures, those of \path{gcc.dg/vect/vect-alias-check-4.c}, are
-there without the changes. A program that calls the products with
+\textbf{Checked with all of GCC's C test suite} (\texttt{make
+check-gcc}), against a build of the same tree before any of the loop
+work: 216,372 passes with the loop work and 216,242 without, the
+difference being the tests that the loop work adds. The failures are the
+same in both, 79 of them, in tests of debug information, of the x86
+target and of plugins. One test failed with the loop work only,
+\path{gcc.dg/vect/vect-alias-check-4.c}: it expects a message of the
+vectorizer that \flag{-fruntime-overlap-check} had reworded. The test
+was brought up to date. A program that calls the products with
 arrays that overlap in five ways gives the results of \flag{-O0}. None
 of this is in the Fedora packages built on 2~January 2027.
 
@@ -776,9 +781,6 @@ branch \texttt{loop-work} of \url{https://github.com/steleman/gcc-16.2.1}.
   syr2k.
 \item \textbf{Rows whose length is known only at run time.} The
   dependence analysis cannot always tell the elements apart.
-\item \textbf{The failing GCC test}
-  \path{gcc.dg/vect/vect-alias-check-4.c}, which fails without these
-  changes as well, has not been looked into.
 \end{itemize}
 
 \end{document}
