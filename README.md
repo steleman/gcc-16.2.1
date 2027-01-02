@@ -13,7 +13,7 @@ proposed to the GCC project.
 | Branch | Contents |
 |---|---|
 | `main` | The tarball, Fedora's patches, and the nine patches of the large code model series. The first set of RPMs (`lpic1`) was built from it. |
-| `loop-work` | `main` plus nine patches for loop optimizations: array remapping, loop fusion at link time, loop unfolding, three supporting options and `#pragma loopopt`. The current RPMs (`lpic2.loop1`) are built from it. |
+| `loop-work` | `main` plus eleven patches for loop optimizations: array remapping, loop fusion at link time, loop unfolding, three supporting options, `#pragma loopopt`, and loop interchange of the matrix product. The current RPMs (`lpic2.loop1`) are built from the first nine. |
 | `research-docs` | The documents (LaTeX and PDF) that describe the loop work in GCC and LLVM. No source. |
 
 ## How `main` is built up
@@ -47,8 +47,9 @@ linker that implement the same sequences:
 
 ## The loop work on this branch
 
-This branch, `loop-work`, is `main` plus nine commits. The current RPMs
-are built from it.
+This branch, `loop-work`, is `main` plus eleven commits. The current RPMs
+are built from the first nine; the last two (2 January 2027) are not in
+them.
 
 | Option | What it does |
 |---|---|
@@ -63,10 +64,20 @@ or one array: `unfold`, `nounfold`, `interchange`, `nointerchange`,
 `unconditional_stores`,
 `overlap_checks(N)`, `fuse`, `nofuse`, `remap`, `noremap`, in front of a
 loop or a function, or for a region between `push` and `pop`. It is
-implemented for C, and its spelling is shared with Clang.
+implemented for C, and its spelling is shared with Clang; Clang's own
+items, such as `polyhedral`, are accepted and do nothing.
 
-The nine commits are also in `loop-patches/` as patch files, and in
-`rpm/loop-patches/` under the names that the spec file gives them.
+**Loop interchange of the matrix product** (patch 0010) needs no option:
+it changes the interchange pass that `-O3` already runs. The pass refused
+every floating-point sum of the inner loop without `-fassociative-math`;
+for a sum that is stored to an element of an array nothing is
+reassociated, and it is now taken. 1024 x 1024 doubles: 0.78 s to 0.17 s,
+with the results of `-O0` to the last bit. Unlike the options above, this
+changes what `-O3` does for every program.
+
+The eleven commits are also in `loop-patches/` as patch files. The first
+nine are in `rpm/loop-patches/` under the names that the spec file gives
+them.
 
 The options are off by default. They are described, with measurements and
 with the cases in which they must not be used, in the documents on the

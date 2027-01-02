@@ -1,0 +1,250 @@
+From 111787c016e21a0d8d9d64d3796749b08631f8b8 Mon Sep 17 00:00:00 2001
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Date: Sat, 2 Jan 2027 06:11:11 -0500
+Subject: [PATCH 10/11] tree-optimization: Interchange loops with a simple FP
+ reduction
+
+The loop interchange pass refused every floating-point reduction of the
+inner loop unless -fassociative-math was given.  For a simple reduction
+that is more than is needed: the pass undoes it, so that the value is
+loaded from and stored to its memory reference in every iteration of the
+inner loop, and after interchange each element is still reduced over
+those iterations in their original order.  Nothing is reassociated.  The
+matrix product
+
+  for (i) for (j) for (k) c[i][j] += a[i][k] * b[k][j];
+
+was therefore left with its innermost loop going down a column of b.
+The check is now made after the reduction is classified, and only for
+reductions that are not simple (a sum over the whole nest is still
+refused without -fassociative-math).
+
+The product whose sum starts from a constant, "c[i][j] = 0" in front of
+the loop over k or a scalar that is stored behind it, was then stopped
+by the stmt cost: the constant costs two stmts in the inner loop.  Those
+no longer weigh against an interchange after which every memory
+reference is sequential where one was not before and the strides are
+shorter by the ratio.
+
+1024 x 1024 doubles, x86-64, -O3 -march=native, one thread: 0.78 s to
+0.17 s for the three forms, with the results of -O0 to the last bit.
+execute.exp, tree-ssa.exp and vect.exp: 44,956 passes; the only
+failures, six of gcc.dg/vect/vect-alias-check-4.c, are there without
+this change as well.
+
+gcc/ChangeLog:
+
+	* gimple-loop-interchange.cc (loop_cand::analyze_iloop_reduction_var):
+	Require -fassociative-math for a floating-point reduction only if it
+	is not a simple one.
+	(should_interchange_loops): Do not let the stmt cost stop an
+	interchange that makes all memory references sequential.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.dg/tree-ssa/loop-interchange-fp-1.c: New test.
+	* gcc.dg/tree-ssa/loop-interchange-fp-2.c: New test.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ gcc/gimple-loop-interchange.cc                | 41 ++++++---
+ .../gcc.dg/tree-ssa/loop-interchange-fp-1.c   | 83 +++++++++++++++++++
+ .../gcc.dg/tree-ssa/loop-interchange-fp-2.c   | 19 +++++
+ 3 files changed, 133 insertions(+), 10 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-fp-1.c
+ create mode 100644 gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-fp-2.c
+
+diff --git a/gcc/gimple-loop-interchange.cc b/gcc/gimple-loop-interchange.cc
+index 3b6217599..05afe247c 100644
+--- a/gcc/gimple-loop-interchange.cc
++++ b/gcc/gimple-loop-interchange.cc
+@@ -507,15 +507,16 @@ loop_cand::analyze_iloop_reduction_var (tree var)
+     return false;
+ 
+   /* Check the reduction operation.  We require a left-associative operation.
+-     For FP math we also need to be allowed to associate operations.  */
++     For FP math we also need to be allowed to associate operations, unless
++     the reduction turns out to be a simple one; see below.  */
++  bool fp_without_assoc = (FLOAT_TYPE_P (TREE_TYPE (var))
++			   && ! flag_associative_math);
+   if (gassign *ass = dyn_cast <gassign *> (single_use))
+     {
+       enum tree_code code = gimple_assign_rhs_code (ass);
+       if (! (associative_tree_code (code)
+ 	     || (code == MINUS_EXPR
+-		 && use_p->use == gimple_assign_rhs1_ptr (ass)))
+-	  || (FLOAT_TYPE_P (TREE_TYPE (var))
+-	      && ! flag_associative_math))
++		 && use_p->use == gimple_assign_rhs1_ptr (ass))))
+ 	return false;
+     }
+   else
+@@ -570,6 +571,18 @@ loop_cand::analyze_iloop_reduction_var (tree var)
+ 
+   classify_simple_reduction (re);
+ 
++  /* A simple reduction is undone for interchange: it is loaded from and
++     stored to its memory reference in every iteration of the inner loop.
++     Each element is then still reduced over the iterations of the inner
++     loop in their original order, so nothing is reassociated and FP math
++     needs no permission.  Any other reduction is computed in another
++     order after interchange.  */
++  if (fp_without_assoc && re->type != SIMPLE_RTYPE)
++    {
++      free (re);
++      return false;
++    }
++
+   if (dump_file && (dump_flags & TDF_DETAILS))
+     dump_reduction (re);
+ 
+@@ -1569,18 +1582,26 @@ should_interchange_loops (unsigned i_idx, unsigned o_idx,
+   if (num_unresolved_drs != 0 || num_resolved_not_ok_drs != 0)
+     return false;
+ 
++  /* We use different stride comparison ratio for interchanging innermost
++     two loops or not.  The idea is to be conservative in interchange for
++     the innermost loops.  */
++  ratio = innermost_loops_p ? INNER_STRIDE_RATIO : OUTER_STRIDE_RATIO;
++
+   /* Stmts of outer loop will be moved to inner loop.  If there are two many
+      such stmts, it could make inner loop costly.  Here we compare stmt cost
+-     between outer and inner loops.  */
++     between outer and inner loops.  The stmts do not weigh against an
++     interchange after which every memory reference is sequential where
++     one was not before, and the strides are shorter by the ratio: that is
++     the matrix product whose sum starts from a constant, which costs two
++     stmts in the inner loop and saves a cache miss in every iteration.  */
++  bool all_seq_gain_p
++    = (!all_seq_dr_before_p && all_seq_dr_after_p
++       && wi::gtu_p (iloop_strides, wi::mul (oloop_strides, ratio)));
+   if (i_stmt_cost && o_stmt_cost
++      && !all_seq_gain_p
+       && num_old_inv_drs + o_stmt_cost > num_new_inv_drs
+       && o_stmt_cost * STMT_COST_RATIO > i_stmt_cost)
+     return false;
+-
+-  /* We use different stride comparison ratio for interchanging innermost
+-     two loops or not.  The idea is to be conservative in interchange for
+-     the innermost loops.  */
+-  ratio = innermost_loops_p ? INNER_STRIDE_RATIO : OUTER_STRIDE_RATIO;
+   /* Do interchange if it gives better data locality behavior.  */
+   if (wi::gtu_p (iloop_strides, wi::mul (oloop_strides, ratio)))
+     return true;
+diff --git a/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-fp-1.c b/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-fp-1.c
+new file mode 100644
+index 000000000..8d8bc8294
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-fp-1.c
+@@ -0,0 +1,83 @@
++/* A floating-point sum of the innermost loop that is stored to an element
++   of an array is interchanged without -fassociative-math: it is kept in
++   its element in every iteration, and each element is summed in the order
++   it was.  The results are the same to the last bit.  */
++/* { dg-do run } */
++/* { dg-options "-O2 -floop-interchange -fdump-tree-linterchange-details" } */
++/* { dg-require-effective-target size32plus } */
++/* { dg-skip-if "too big data segment" { visium-*-* } } */
++
++#define N 200
++double a[N][N], b[N][N], c[N][N], d[N][N], e[N][N], ref[N][N];
++
++/* "c[i][j] += ...": the sum begins with what the element holds.  */
++__attribute__((noipa)) void
++plus_eq (void)
++{
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      for (int k = 0; k < N; k++)
++	c[i][j] += a[i][k] * b[k][j];
++}
++
++/* The sum begins with a constant.  */
++__attribute__((noipa)) void
++zero_then_add (void)
++{
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      {
++	d[i][j] = 0;
++	for (int k = 0; k < N; k++)
++	  d[i][j] += a[i][k] * b[k][j];
++      }
++}
++
++__attribute__((noipa)) void
++scalar_sum (void)
++{
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      {
++	double s = 0;
++	for (int k = 0; k < N; k++)
++	  s += a[i][k] * b[k][j];
++	e[i][j] = s;
++      }
++}
++
++__attribute__((noipa, optimize ("O0"))) void
++reference (void)
++{
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      {
++	double s = 0;
++	for (int k = 0; k < N; k++)
++	  s += a[i][k] * b[k][j];
++	ref[i][j] = s;
++      }
++}
++
++int
++main (void)
++{
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      {
++	a[i][j] = ((i * 7 + j) % 13) / 7.0;
++	b[i][j] = ((i + j * 3) % 11) / 3.0;
++      }
++  plus_eq ();
++  zero_then_add ();
++  scalar_sum ();
++  reference ();
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      if (c[i][j] != ref[i][j] || d[i][j] != ref[i][j]
++	  || e[i][j] != ref[i][j])
++	__builtin_abort ();
++  return 0;
++}
++
++/* { dg-final { scan-tree-dump-times "Loop_pair<outer:., inner:.> is interchanged" 3 "linterchange" } } */
+diff --git a/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-fp-2.c b/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-fp-2.c
+new file mode 100644
+index 000000000..f5281d048
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-fp-2.c
+@@ -0,0 +1,19 @@
++/* A floating-point sum over the whole loop nest is added up in another
++   order after interchange, so it still needs -fassociative-math.  */
++/* { dg-do compile } */
++/* { dg-options "-O2 -floop-interchange -fdump-tree-linterchange-details" } */
++
++#define N 1000
++double u[N][N];
++
++double
++whole_nest (void)
++{
++  double sum = 0;
++  for (int j = 0; j < N; j++)
++    for (int i = 0; i < N; i++)
++      sum += u[i][j];
++  return sum;
++}
++
++/* { dg-final { scan-tree-dump-not "is interchanged" "linterchange" } } */
+-- 
+2.52.0
+
