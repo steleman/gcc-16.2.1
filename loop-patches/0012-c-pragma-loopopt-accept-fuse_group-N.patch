@@ -1,0 +1,87 @@
+From 78c0b815e1a4fc94fff923b4dc0058acd235d79d Mon Sep 17 00:00:00 2001
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Date: Sat, 2 Jan 2027 07:03:13 -0500
+Subject: [PATCH] c: #pragma loopopt: accept fuse_group(N)
+
+Clang's item for loop nests to fuse with one another.  It is accepted
+and does nothing here, as Clang's other items are.
+
+gcc/c-family/ChangeLog:
+
+	* c-pragma.cc (handle_pragma_loopopt): Accept "fuse_group(N)".
+
+gcc/ChangeLog:
+
+	* doc/extend.texi (Loop-Specific Pragmas): Mention it.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.dg/pragma-loopopt-1.c: Use it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ gcc/c-family/c-pragma.cc                | 13 ++++++++++++-
+ gcc/doc/extend.texi                     |  2 +-
+ gcc/testsuite/gcc.dg/pragma-loopopt-1.c |  2 +-
+ 3 files changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/gcc/c-family/c-pragma.cc b/gcc/c-family/c-pragma.cc
+index acf8d6374..5847bbfb8 100644
+--- a/gcc/c-family/c-pragma.cc
++++ b/gcc/c-family/c-pragma.cc
+@@ -1139,7 +1139,7 @@ handle_pragma_target(cpp_reader *)
+    The spelling is shared with Clang, so that a source file needs no
+    #ifdef, and Clang's items are accepted and do nothing here:
+    unroll_remainder(loop|chain|binary|table), unroll_min_trip(N), split,
+-   nosplit, polyhedral, nopolyhedral.
++   nosplit, polyhedral, nopolyhedral, fuse_group(N).
+ 
+    It is implemented for C.  */
+ 
+@@ -1280,6 +1280,17 @@ handle_pragma_loopopt (cpp_reader *)
+ 	      return;
+ 	    }
+ 	}
++      else if (!strcmp (name, "fuse_group"))
++	{
++	  /* Clang's.  */
++	  if (!number)
++	    {
++	      warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
++			  "expected %<fuse_group(N)%> with N a number; "
++			  "ignored");
++	      return;
++	    }
++	}
+       else if (arg_type != CPP_EOF)
+ 	{
+ 	  warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
+diff --git a/gcc/doc/extend.texi b/gcc/doc/extend.texi
+index 6ace9e923..a3732dd3b 100644
+--- a/gcc/doc/extend.texi
++++ b/gcc/doc/extend.texi
+@@ -10828,7 +10828,7 @@ items cannot be given with @code{push}.
+ The spelling is shared with Clang, and the items that only Clang acts on
+ are accepted and ignored: @code{unroll_remainder(@var{layout})},
+ @code{unroll_min_trip(@var{n})}, @code{split}, @code{nosplit},
+-@code{polyhedral} and @code{nopolyhedral}.  A
++@code{polyhedral}, @code{nopolyhedral} and @code{fuse_group(@var{n})}.  A
+ pragma that is not understood is ignored with a warning
+ (@option{-Wpragmas}).
+ 
+diff --git a/gcc/testsuite/gcc.dg/pragma-loopopt-1.c b/gcc/testsuite/gcc.dg/pragma-loopopt-1.c
+index 55b638eca..1b150ce11 100644
+--- a/gcc/testsuite/gcc.dg/pragma-loopopt-1.c
++++ b/gcc/testsuite/gcc.dg/pragma-loopopt-1.c
+@@ -18,7 +18,7 @@
+ #pragma loopopt push remap	/* { dg-warning "cannot be given with 'push'" } */
+ 
+ /* The items of Clang are accepted, and checked.  */
+-#pragma loopopt push split nosplit polyhedral nopolyhedral unroll_remainder(table) unroll_min_trip(32)
++#pragma loopopt push split nosplit polyhedral nopolyhedral fuse_group(2) unroll_remainder(table) unroll_min_trip(32)
+ #pragma loopopt pop
+ #pragma loopopt unroll_remainder(ternary)	/* { dg-warning "expected 'unroll_remainder" } */
+ #pragma loopopt unroll_min_trip(0)	/* { dg-warning "expected 'unroll_min_trip" } */
+-- 
+2.52.0
+
