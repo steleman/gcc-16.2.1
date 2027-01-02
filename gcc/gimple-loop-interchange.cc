@@ -507,15 +507,16 @@ loop_cand::analyze_iloop_reduction_var (tree var)
     return false;
 
   /* Check the reduction operation.  We require a left-associative operation.
-     For FP math we also need to be allowed to associate operations.  */
+     For FP math we also need to be allowed to associate operations, unless
+     the reduction turns out to be a simple one; see below.  */
+  bool fp_without_assoc = (FLOAT_TYPE_P (TREE_TYPE (var))
+			   && ! flag_associative_math);
   if (gassign *ass = dyn_cast <gassign *> (single_use))
     {
       enum tree_code code = gimple_assign_rhs_code (ass);
       if (! (associative_tree_code (code)
 	     || (code == MINUS_EXPR
-		 && use_p->use == gimple_assign_rhs1_ptr (ass)))
-	  || (FLOAT_TYPE_P (TREE_TYPE (var))
-	      && ! flag_associative_math))
+		 && use_p->use == gimple_assign_rhs1_ptr (ass))))
 	return false;
     }
   else
@@ -569,6 +570,18 @@ loop_cand::analyze_iloop_reduction_var (tree var)
   re->lcssa_phi = lcssa_phi;
 
   classify_simple_reduction (re);
+
+  /* A simple reduction is undone for interchange: it is loaded from and
+     stored to its memory reference in every iteration of the inner loop.
+     Each element is then still reduced over the iterations of the inner
+     loop in their original order, so nothing is reassociated and FP math
+     needs no permission.  Any other reduction is computed in another
+     order after interchange.  */
+  if (fp_without_assoc && re->type != SIMPLE_RTYPE)
+    {
+      free (re);
+      return false;
+    }
 
   if (dump_file && (dump_flags & TDF_DETAILS))
     dump_reduction (re);
@@ -1569,18 +1582,26 @@ should_interchange_loops (unsigned i_idx, unsigned o_idx,
   if (num_unresolved_drs != 0 || num_resolved_not_ok_drs != 0)
     return false;
 
-  /* Stmts of outer loop will be moved to inner loop.  If there are two many
-     such stmts, it could make inner loop costly.  Here we compare stmt cost
-     between outer and inner loops.  */
-  if (i_stmt_cost && o_stmt_cost
-      && num_old_inv_drs + o_stmt_cost > num_new_inv_drs
-      && o_stmt_cost * STMT_COST_RATIO > i_stmt_cost)
-    return false;
-
   /* We use different stride comparison ratio for interchanging innermost
      two loops or not.  The idea is to be conservative in interchange for
      the innermost loops.  */
   ratio = innermost_loops_p ? INNER_STRIDE_RATIO : OUTER_STRIDE_RATIO;
+
+  /* Stmts of outer loop will be moved to inner loop.  If there are two many
+     such stmts, it could make inner loop costly.  Here we compare stmt cost
+     between outer and inner loops.  The stmts do not weigh against an
+     interchange after which every memory reference is sequential where
+     one was not before, and the strides are shorter by the ratio: that is
+     the matrix product whose sum starts from a constant, which costs two
+     stmts in the inner loop and saves a cache miss in every iteration.  */
+  bool all_seq_gain_p
+    = (!all_seq_dr_before_p && all_seq_dr_after_p
+       && wi::gtu_p (iloop_strides, wi::mul (oloop_strides, ratio)));
+  if (i_stmt_cost && o_stmt_cost
+      && !all_seq_gain_p
+      && num_old_inv_drs + o_stmt_cost > num_new_inv_drs
+      && o_stmt_cost * STMT_COST_RATIO > i_stmt_cost)
+    return false;
   /* Do interchange if it gives better data locality behavior.  */
   if (wi::gtu_p (iloop_strides, wi::mul (oloop_strides, ratio)))
     return true;
