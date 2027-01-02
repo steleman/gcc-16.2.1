@@ -1931,6 +1931,11 @@ should_interchange_loops (unsigned i_idx, unsigned o_idx,
   unsigned num_unresolved_drs = 0;
   unsigned num_resolved_ok_drs = 0;
   unsigned num_resolved_not_ok_drs = 0;
+  /* Whether interchange would make the inner loop add up a floating-point
+     value in one place, which cannot be vectorized without reassociation;
+     and the innermost loop of the nest.  */
+  bool new_fp_recurrence_p = false;
+  class loop *deepest = NULL;
 
   if (dump_info_p && dump_file && (dump_flags & TDF_DETAILS))
     fprintf (dump_file, "\nData ref strides:\n\tmem_ref:\t\tiloop\toloop\n");
@@ -1939,6 +1944,19 @@ should_interchange_loops (unsigned i_idx, unsigned o_idx,
     {
       vec<tree> *stride = DR_ACCESS_STRIDE (dr);
       tree iloop_stride = (*stride)[i_idx], oloop_stride = (*stride)[o_idx];
+
+      /* A statement that an earlier interchange of the nest removed, the
+	 store that a reduction started from, is in no block.  */
+      if (basic_block dr_bb = gimple_bb (DR_STMT (dr)))
+	if (!deepest
+	    || loop_depth (dr_bb->loop_father) > loop_depth (deepest))
+	  deepest = dr_bb->loop_father;
+      if (DR_IS_WRITE (dr)
+	  && FLOAT_TYPE_P (TREE_TYPE (DR_REF (dr)))
+	  && !flag_associative_math
+	  && !integer_zerop (iloop_stride)
+	  && integer_zerop (oloop_stride))
+	new_fp_recurrence_p = true;
 
       bool subloop_stride_p = false;
       /* Data ref can't be invariant or sequential access at current loop if
@@ -2022,6 +2040,44 @@ should_interchange_loops (unsigned i_idx, unsigned o_idx,
 
   if (num_unresolved_drs != 0 || num_resolved_not_ok_drs != 0)
     return false;
+
+  /* If interchange makes the inner loop a floating-point sum in one
+     place, the loop is no longer vectorized as it may be now, with its
+     elements independent of one another.  That is worth it only if the
+     loop as it is goes through more pages than the TLB holds: then every
+     access of it misses.  Measured on PolyBench's syrk and syr2k, whose
+     inner loops go down a column: interchange is up to 2.2 times slower
+     below some 1,500 pages and up to 5.6 times faster above.  */
+  if (new_fp_recurrence_p && innermost_loops_p
+      && param_loop_interchange_tlb_entries > 0 && deepest)
+    {
+      HOST_WIDE_INT niters = estimated_stmt_executions_int (deepest);
+      if (niters < 0)
+	niters = likely_max_stmt_executions_int (deepest);
+      if (niters >= 0)
+	{
+	  const unsigned HOST_WIDE_INT page = 4096;
+	  unsigned HOST_WIDE_INT pages = 0;
+	  for (i = 0; datarefs.iterate (i, &dr); ++i)
+	    {
+	      tree s = (*DR_ACCESS_STRIDE (dr))[i_idx];
+	      if (TREE_CODE (s) != INTEGER_CST || integer_zerop (s))
+		continue;
+	      unsigned HOST_WIDE_INT step
+		= wi::abs (wi::to_widest (s)).to_uhwi ();
+	      pages += (step >= page ? (unsigned HOST_WIDE_INT) niters
+			: (unsigned HOST_WIDE_INT) niters * step / page);
+	    }
+	  if (pages <= (unsigned) param_loop_interchange_tlb_entries)
+	    {
+	      if (dump_file && (dump_flags & TDF_DETAILS))
+		fprintf (dump_file, "Interchange would make the inner loop a "
+			 "floating-point sum, and the loop touches only "
+			 HOST_WIDE_INT_PRINT_UNSIGNED " pages\n", pages);
+	      return false;
+	    }
+	}
+    }
 
   /* We use different stride comparison ratio for interchanging innermost
      two loops or not.  The idea is to be conservative in interchange for
