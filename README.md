@@ -13,7 +13,7 @@ proposed to the GCC project.
 | Branch | Contents |
 |---|---|
 | `main` | The tarball, Fedora's patches, and the nine patches of the large code model series. The first set of RPMs (`lpic1`) was built from it. |
-| `loop-work` | `main` plus twenty patches for loop optimizations: array remapping, loop fusion at link time, loop unfolding, three supporting options, `#pragma loopopt`, and loop interchange of the matrix product. The current RPMs (`lpic2.loop1`) are built from the first nine. |
+| `loop-work` | `main` plus twenty-two patches for loop optimizations: array remapping, loop fusion at link time, loop unfolding, three supporting options, `#pragma loopopt`, and loop interchange of the matrix product. The current RPMs (`lpic2.loop1`) are built from the first nine. |
 | `research-docs` | The documents (LaTeX and PDF) that describe the loop work in GCC and LLVM. No source. |
 
 ## How `main` is built up
