@@ -556,16 +556,26 @@ Loop nests in a row: worth trying
   took innermost loops only; it now fuses the outer loops of two nests
   and then the loops inside them. For nests it takes declared arrays
   whose rows the two nests go through alike (\texttt{x[i][j]}).
-\item \textbf{GCC also takes arrays that are reached through pointers}
+\item \textbf{Both also take arrays that are reached through pointers}
   (5~January 2027). Nothing says that such arrays are apart, so the
   nests of the group get a second version each, and one test in front of
   them all compares the ranges of addresses that the nests use. If the
   arrays are apart, the nests that are fused run; if two of them
-  overlap, the copies run, as the nests ran before.
-  \flag{--param loop-interchange-max-overlap-checks=}$n$ is the most
-  pairs of arrays that are tested, and 0 turns this off.
-\item \textbf{Clang does not:} its fusion pass leaves nests through
-  pointers apart.
+  overlap, the copies run, as the nests ran before. If no nests can be
+  fused even so, nothing is changed.
+\item The most pairs of arrays that are tested is 8. In GCC the
+  parameter of the interchange pass sets it, and 0 turns this off; in
+  Clang two options do, after \flag{-mllvm}:
+\begin{lstlisting}
+--param loop-interchange-max-overlap-checks=N     GCC
+-loop-fusion-runtime-overlap-checks=false     turns it off
+-loop-fusion-max-runtime-overlap-checks=N     the most pairs tested (8)
+\end{lstlisting}
+\item \textbf{One array in two nests through one pointer} is taken where
+  the two nests use the same row in the same iteration. GCC's first
+  version of this rule (patch 0018) compared only where the rows begin,
+  and fused a nest that reads the row above with the nest that writes
+  the row: the results were wrong. Patch 0019 corrects it.
 \end{itemize}
 
 \subsection{What was measured}
@@ -596,18 +606,43 @@ The same three nests with the four arrays passed as pointers
 \toprule
 Grouping & Clang, seconds & GCC, seconds \\
 \midrule
-as written: \{1\} \{2\} \{3\}     & 0.57 & 0.60 \\
-\{1 2\} \{3\}                       &      & 0.53 \\
-\{1\} \{2 3\}                       &      & 0.53 \\
-\{1 2 3\}                           & 0.57 & 0.41 \\
+as written: \{1\} \{2\} \{3\}     & 0.57 & 0.59 \\
+\{1 2\} \{3\}                       & 0.51 & 0.52 \\
+\{1\} \{2 3\}                       & 0.49 & 0.53 \\
+\{1 2 3\}                           & 0.39 & 0.41 \\
 \bottomrule
 \end{tabular}
 \end{center}
 
-With GCC the results are those of \flag{-O0} for arrays that are apart
-and for arrays that overlap in five ways: one a row below another, one a
-few elements into another, two the same, and two more. Clang leaves the
-nests apart, so its time does not change.
+With both compilers the results are those of \flag{-O0} for arrays that
+are apart and for arrays that overlap in five ways: one a row below
+another, one a few elements into another, two the same, and two more.
+
+On AArch64 under emulation (Clang, \flag{-mcpu=neoverse-v2}, nests of
+$1000\times1000$, two runs) the three nests fused miss the first-level
+data cache 2.25 million times instead of 3.00 million, with 3\% more
+instructions; the results are those of \flag{-O0} on x86-64, also for
+two arrays that are the same.
+
+\subsubsection*{Generated programs}
+
+The run-time test is only as good as the rules that decide what may be
+fused behind it, so both compilers were given 4,000 generated programs:
+two to four loops or loop nests over four pointers, with offsets of one
+element or one row in the subscripts, with fusion groups or without, and
+each run ten times with the four arrays apart or overlapping in nine
+ways. The results are compared with \flag{-O0}.
+
+\begin{itemize}
+\item The first 600 found two faults. GCC gave wrong results in six
+  programs (the rule for one array through one pointer, above). Clang
+  stopped with an internal error in eight, where two rows of loops
+  followed each other directly and shared a block; it now takes one row
+  at a time.
+\item After the corrections all 4,000 give the results of \flag{-O0}
+  with both. A test is kept in 1,322 of them with Clang and in 1,749
+  with GCC.
+\end{itemize}
 
 \subsection{What of the paper is not done}
 
@@ -807,8 +842,10 @@ branch \texttt{loop-work} of \url{https://github.com/steleman/gcc-16.2.1}.
 \item \textbf{GCC:} the number of pages below which it refuses an
   interchange into a floating-point sum was set on one machine.
 \item \textbf{Clang} has no such rule; its pass did not take syrk or
-  syr2k. And it does not fuse loop nests whose arrays are reached
-  through pointers, which GCC now does.
+  syr2k.
+\item \textbf{Fusion through pointers inside another loop.} Both take
+  only rows of loops that are not inside another loop (GCC: whose test
+  can be computed in front of the first).
 \item \textbf{Rows whose length is known only at run time.} The
   dependence analysis cannot always tell the elements apart.
 \end{itemize}

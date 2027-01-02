@@ -1654,14 +1654,27 @@ by running each. Here the advisor lists the groupings
   through alike. The three nests below take 0.50, 0.42, 0.41 and 0.29
   seconds with GCC. Test:
   \path{gcc.dg/tree-ssa/loopopt-fuse-group-1.c}.
-\item \textbf{Through pointers, in GCC only} (5~January 2027): nests
-  whose arrays are reached through pointers get a second version each,
-  and one test at run time in front of the group compares the ranges of
-  addresses; the fused nests run if the arrays are apart, the copies if
-  two overlap. The same three nests through pointers take 0.60 seconds
-  as written and 0.41 fused, with the results of \flag{-O0} also for
-  arrays that overlap. Clang leaves such nests apart. Test:
-  \path{gcc.dg/tree-ssa/loopopt-fuse-group-2.c}.
+\item \textbf{Through pointers} (5~January 2027, both compilers):
+  nests whose arrays are reached through pointers get a second version
+  each, and one test at run time in front of the group compares the
+  ranges of addresses; the fused nests run if the arrays are apart, the
+  copies if two overlap. The same three nests through pointers take
+  0.57 seconds as written and 0.39 fused with Clang, 0.59 and 0.41 with
+  GCC, with the results of \flag{-O0} also for arrays that overlap.
+\item The most pairs of arrays tested is 8. In GCC the parameter of
+  the interchange pass sets it, and 0 turns the test off; in Clang two
+  options do, after \flag{-mllvm}:
+\begin{lstlisting}
+--param loop-interchange-max-overlap-checks=N     GCC
+-loop-fusion-runtime-overlap-checks=false     turns it off
+-loop-fusion-max-runtime-overlap-checks=N     the most pairs tested (8)
+\end{lstlisting}
+\item GCC's patch 0018 gave wrong results where one nest reads the row
+  above the row that the next nest writes through the same pointer;
+  patch 0019 corrects it.
+\item Tests: \path{fuse-groups-overlap-checks.ll} in
+  \path{llvm/test/Transforms/LoopFusion}; in GCC
+  \path{loopopt-fuse-group-2.c} and \path{loopopt-fuse-group-3.c}.
 \end{itemize}
 
 \textbf{Measured:} the three nests above, 3000 by 3000 \texttt{double},
