@@ -391,7 +391,7 @@ pragma.
 
 \textbf{Checked with all of GCC's C test suite} (\texttt{make
 check-gcc}), against a build of the same tree before any of the loop
-work, last on 5~January 2027 with all nineteen patches: 216,386 passes
+work, last on 5~January 2027 with all twenty patches: 216,390 passes
 with the loop work and 216,242 without, the
 difference being the tests that the loop work adds. The failures are the
 same in both, 79 of them, in tests of debug information, of the x86
@@ -643,7 +643,63 @@ ways. The results are compared with \flag{-O0}.
 \item After the corrections all 4,000 give the results of \flag{-O0}
   with both. A test is kept in 1,322 of them with Clang and in 1,749
   with GCC.
+\item A second set of 4,000 has six programs in ten inside a loop of
+  three iterations whose counter is in some of the subscripts. Clang
+  gave the results of \flag{-O0} for all of them. GCC stopped with an
+  internal error in 35: a loop that was tried for a row and not taken
+  left its tests behind, and the test in front then used a value that
+  is computed after it. Patch 0020 corrects that; all 4,000 then give
+  the results of \flag{-O0} with GCC too. A test is kept in 1,127 with
+  Clang and in 1,867 with GCC.
 \end{itemize}
+
+\subsubsection*{Inside another loop}
+
+The loops of a group can be inside another loop, a loop over time steps
+for one:
+
+\begin{lstlisting}
+for (t = 0; t < steps; t++) {
+  #pragma loopopt fuse_group(1)
+  for (i ...) for (j ...) a[i * N + j] = b[i * N + j] * 2.0 + 1.0;
+  #pragma loopopt fuse_group(1)
+  for (i ...) for (j ...) c[i * N + j] = a[i * N + j] * a[i * N + j];
+  #pragma loopopt fuse_group(1)
+  for (i ...) for (j ...) d[i * N + j] = c[i * N + j] + b[i * N + j];
+}
+\end{lstlisting}
+
+\begin{itemize}
+\item Both compilers put the test inside the loop around the nests, in
+  front of the first of them.
+\item \textbf{GCC} compares the ranges of one iteration of the loop
+  around them. It did this from patch 0018 on; an earlier version of
+  this document said that it did not.
+\item \textbf{Clang} (5~January 2027) compares the ranges of all the
+  iterations of the loops around them. It tells the fused loops that
+  their arrays are apart with alias scopes, which a later pass may use
+  for the loops around them as well, so the test has to hold for those.
+\end{itemize}
+
+The three nests above with 20 time steps, arrays of 68~MB:
+
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Grouping & Clang, seconds & GCC, seconds \\
+\midrule
+as written: \{1\} \{2\} \{3\}     & 0.57 & 0.59 \\
+\{1 2\} \{3\}                       & 0.51 & 0.52 \\
+\{1\} \{2 3\}                       & 0.49 & 0.53 \\
+\{1 2 3\}                           & 0.39 & 0.41 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The results are those of \flag{-O0} for arrays that are apart and for
+the five ways of overlapping, with both. On AArch64 under emulation
+(Clang, nests of $1000\times1000$) the first-level data cache misses go
+from 3.00 to 2.25 million, as without the loop around the nests.
 
 \subsection{What of the paper is not done}
 
@@ -823,7 +879,7 @@ Tests, in GCC, all in \path{gcc.dg/tree-ssa/}:
 \item \path{loop-interchange-overlap-1.c}, \path{-2.c} and \path{-3.c}
 \item \path{loop-interchange-start-1.c}
 \item \path{loop-interchange-tlb-1.c}, \path{-2.c} and \path{-3.c}
-\item \path{loopopt-fuse-group-1.c} and \path{loopopt-fuse-group-2.c}
+\item \path{loopopt-fuse-group-1.c} to \path{loopopt-fuse-group-4.c}
 \end{itemize}
 
 The LLVM work is on the branch \texttt{loop-advisor} of
@@ -844,9 +900,9 @@ branch \texttt{loop-work} of \url{https://github.com/steleman/gcc-16.2.1}.
   interchange into a floating-point sum was set on one machine.
 \item \textbf{Clang} has no such rule; its pass did not take syrk or
   syr2k.
-\item \textbf{Fusion through pointers inside another loop.} Both take
-  only rows of loops that are not inside another loop (GCC: whose test
-  can be computed in front of the first).
+\item \textbf{Clang's test inside another loop} covers all the
+  iterations of the loops around the row, so arrays that overlap only
+  between different iterations send every iteration to the copies.
 \item \textbf{Rows whose length is known only at run time.} The
   dependence analysis cannot always tell the elements apart.
 \end{itemize}

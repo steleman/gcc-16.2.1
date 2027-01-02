@@ -1672,9 +1672,15 @@ by running each. Here the advisor lists the groupings
 \item GCC's patch 0018 gave wrong results where one nest reads the row
   above the row that the next nest writes through the same pointer;
   patch 0019 corrects it.
+\item \textbf{Inside another loop} (a loop over time steps around the
+  nests) both fuse as well; the test stands inside that loop. GCC
+  compares the ranges of one iteration of it, Clang those of all its
+  iterations. The three nests inside 20 time steps take 0.57 seconds as
+  written and 0.39 fused with Clang, 0.59 and 0.41 with GCC. GCC's
+  patch 0020 corrects an internal error there.
 \item Tests: \path{fuse-groups-overlap-checks.ll} in
   \path{llvm/test/Transforms/LoopFusion}; in GCC
-  \path{loopopt-fuse-group-2.c} and \path{loopopt-fuse-group-3.c}.
+  \path{loopopt-fuse-group-2.c} to \path{loopopt-fuse-group-4.c}.
 \end{itemize}
 
 \textbf{Measured:} the three nests above, 3000 by 3000 \texttt{double},
@@ -2496,8 +2502,8 @@ by 1024: 0.79 to 0.20 seconds. Test:
 \textbf{This changes what \flag{-O3} does in GCC for every program},
 unlike the Clang change, which is behind an option. Checked:
 all of GCC's C test suite (\texttt{make check-gcc}) against a build of
-the tree before the loop work, last on 5~January 2027 with all nineteen
-patches: 216,386 passes, and the same 79 failures as without the loop
+the tree before the loop work, last on 5~January 2027 with all twenty
+patches: 216,390 passes, and the same 79 failures as without the loop
 work. Tests:
 \path{gcc.dg/tree-ssa/loop-interchange-fp-1.c} and \path{-2.c}. It is
 patch 0010 of the loop work and is \textbf{not in the packages} built on
