@@ -150,6 +150,11 @@ typedef struct reduction
      memory in the outer loop, in front of the inner loop, if there is
      one.  It is not needed once the reduction is undone.  */
   gimple *start_store;
+  /* INIT is computed in the outer loop from what the memory holds, as in
+     "x[i][j] *= beta" in front of the inner loop: PRODUCER is the load,
+     and the statements from it to the definition of INIT, all in one
+     block, are used for nothing else.  */
+  bool computed_start;
   enum reduction_type type;
 } *reduction_p;
 
@@ -398,6 +403,72 @@ loop_cand::can_interchange_p (loop_cand *iloop)
   return true;
 }
 
+/* INIT_DEF computes, in one block, the value that a reduction starts from.
+   If it does so from one load and statements without side effects, returns
+   the load and puts into CHAIN, in the order of the block, the load and
+   the statements that depend on it, INIT_DEF last.  Statements that do
+   not depend on the load, such as those that compute its address, are
+   not in CHAIN.  Returns NULL otherwise.  */
+
+static gimple *
+computed_start_chain (gimple *init_def, vec<gimple *> *chain)
+{
+  basic_block bb = gimple_bb (init_def);
+  if (!is_gimple_assign (init_def) || gimple_vuse (init_def)
+      || gimple_has_side_effects (init_def))
+    return NULL;
+  gimple *load = NULL;
+  auto_vec<gimple *, 16> deps, worklist;
+  worklist.safe_push (init_def);
+  while (!worklist.is_empty ())
+    {
+      gimple *stmt = worklist.pop ();
+      if (deps.contains (stmt))
+	continue;
+      if (deps.length () > 16)
+	return NULL;
+      deps.safe_push (stmt);
+      use_operand_p use_p;
+      ssa_op_iter iter;
+      FOR_EACH_SSA_USE_OPERAND (use_p, stmt, iter, SSA_OP_USE)
+	{
+	  gimple *def = SSA_NAME_DEF_STMT (USE_FROM_PTR (use_p));
+	  if (is_a <gphi *> (def) || gimple_bb (def) != bb)
+	    continue;
+	  if (!is_gimple_assign (def) || gimple_has_side_effects (def))
+	    return NULL;
+	  if (gimple_vuse (def))
+	    {
+	      if (!gimple_assign_load_p (def) || (load && load != def))
+		return NULL;
+	      load = def;
+	    }
+	  worklist.safe_push (def);
+	}
+    }
+  if (!load)
+    return NULL;
+  /* From the load on, what uses a statement of the chain is in it.  */
+  chain->safe_push (load);
+  gimple_stmt_iterator gsi = gsi_for_stmt (load);
+  for (gsi_next (&gsi); !gsi_end_p (gsi); gsi_next (&gsi))
+    {
+      gimple *stmt = gsi_stmt (gsi);
+      if (!deps.contains (stmt))
+	continue;
+      use_operand_p use_p;
+      ssa_op_iter iter;
+      bool uses_chain = false;
+      FOR_EACH_SSA_USE_OPERAND (use_p, stmt, iter, SSA_OP_USE)
+	uses_chain |= chain->contains (SSA_NAME_DEF_STMT (USE_FROM_PTR (use_p)));
+      if (uses_chain)
+	chain->safe_push (stmt);
+      if (stmt == init_def)
+	break;
+    }
+  return chain->last () == init_def ? load : NULL;
+}
+
 /* Programmers and optimizers (like loop store motion) may optimize code:
 
      for (int i = 0; i < N; i++)
@@ -437,7 +508,32 @@ loop_cand::classify_simple_reduction (reduction_p re)
 	return;
 
       if (!gimple_assign_load_p (producer))
-	return;
+	{
+	  /* The start may be computed from what the memory holds.  Then
+	     the statements that compute it, all in this block, read
+	     memory once and are used for nothing but the start.  */
+	  auto_vec<gimple *, 16> chain;
+	  gimple *load = computed_start_chain (producer, &chain);
+	  if (!load)
+	    return;
+	  /* What the statements compute is used by them only; the start
+	     itself by the reduction, and perhaps by a store, which is
+	     looked at below.  */
+	  for (gimple *stmt : chain)
+	    {
+	      if (stmt == producer)
+		continue;
+	      imm_use_iterator iter;
+	      use_operand_p use_p;
+	      FOR_EACH_IMM_USE_FAST (use_p, iter, gimple_assign_lhs (stmt))
+		if (!is_gimple_debug (USE_STMT (use_p))
+		    && !chain.contains (USE_STMT (use_p)))
+		  return;
+	    }
+	  producer = load;
+	  re->producer = load;
+	  re->computed_start = true;
+	}
 
       re->init_ref = gimple_assign_rhs1 (producer);
     }
@@ -452,7 +548,7 @@ loop_cand::classify_simple_reduction (reduction_p re)
       /* Stored in every iteration.  If it starts from a constant, the
 	 outer loop may store that constant to the same memory first.  */
       consumer = re->consumer;
-      if (!re->init_ref && gimple_store_p (consumer))
+      if ((!re->init_ref || re->computed_start) && gimple_store_p (consumer))
 	{
 	  basic_block bb = loop_preheader_edge (m_loop)->src;
 	  for (gimple_stmt_iterator gsi = gsi_start_bb (bb);
@@ -570,6 +666,13 @@ loop_cand::analyze_iloop_reduction_var (tree var)
       {
 	stmt = USE_STMT (use_p);
 	if (is_gimple_debug (stmt))
+	  continue;
+
+	/* Or by a store of the start in front of the loop, which has to
+	   turn out to be to the memory of the reduction.  */
+	if (gimple_assign_single_p (stmt) && gimple_store_p (stmt)
+	    && gimple_assign_rhs1 (stmt) == init
+	    && gimple_bb (stmt)->loop_father == m_outer)
 	  continue;
 
 	if (!flow_bb_inside_loop_p (m_loop, gimple_bb (stmt)))
@@ -945,7 +1048,31 @@ loop_cand::undo_simple_reduction (reduction_p re, bitmap dce_seeds)
   tree new_var;
 
   /* Prepare the initialization stmts and insert it to inner loop.  */
-  if (re->producer != NULL)
+  if (re->computed_start)
+    {
+      /* The statements that compute the start go into the inner loop, the
+	 load first: it reads the reduction in every iteration, and what
+	 follows it gives the start, which is taken in the first.  */
+      auto_vec<gimple *, 16> chain;
+      computed_start_chain (SSA_NAME_DEF_STMT (re->init), &chain);
+      gimple_set_vuse (re->producer, NULL_TREE);
+      update_stmt (re->producer);
+      for (gimple *moved : chain)
+	{
+	  from = gsi_for_stmt (moved);
+	  gsi_remove (&from, false);
+	  gimple_seq_add_stmt_without_update (&stmts, moved);
+	}
+      induction_p iv = m_inductions[0];
+      tree cond = make_ssa_name (boolean_type_node);
+      stmt = gimple_build_assign (cond, NE_EXPR, iv->var, iv->init_val);
+      gimple_seq_add_stmt_without_update (&stmts, stmt);
+      new_var = copy_ssa_name (re->var);
+      stmt = gimple_build_assign (new_var, COND_EXPR, cond,
+				  gimple_assign_lhs (re->producer), re->init);
+      gimple_seq_add_stmt_without_update (&stmts, stmt);
+    }
+  else if (re->producer != NULL)
     {
       gimple_set_vuse (re->producer, NULL_TREE);
       update_stmt (re->producer);
