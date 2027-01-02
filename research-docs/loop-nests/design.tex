@@ -21,7 +21,7 @@
 in LLVM and Clang, and in GCC}
 \author{Stefan Teleman \texttt{<stefan.teleman@gmail.com>} \and
 Claude Fable 5.2 (Anthropic)}
-\date{2 January 2027}
+\date{3 January 2027}
 
 \begin{document}
 \maketitle
@@ -56,8 +56,8 @@ matrix product, 1024 by 1024     & 0.78 & 0.17 & GCC, \flag{-O3} \\
 
 \textbf{What there is not.} There is no tiling pass of our own: tiling
 is done by Polly, LLVM's polyhedral optimizer, which is now usable for
-one loop nest at a time. GCC has nothing that corresponds to Polly or to
-the test at run time. Everything is for one thread.
+one loop nest at a time. GCC has nothing that corresponds to Polly.
+Everything is for one thread.
 \end{abstract}
 
 \tableofcontents
@@ -309,21 +309,45 @@ product, for two reasons of its own:
 1024 by 1024: 0.78 to 0.17 seconds for \texttt{+=}, for the start from
 0, and for the sum in a variable, with the results of \flag{-O0}.
 
-\textbf{Three differences from Clang:}
+\textbf{Arrays that may overlap} (3~January 2027). GCC now has the test
+at run time of Section~\ref{sec:overlap} as well: the nest is versioned
+when loops are about to be interchanged, a test compares the ranges of
+addresses, and a copy of the nest as it was runs if two arrays overlap.
+\flag{--param loop-interchange-max-overlap-checks=}$n$ is the most pairs
+tested (8); 0 turns it off. With pointers GCC leaves the store of the sum
+in the inner loop, a form that its pass did not know; it does now, with
+the sum starting from what the element holds or from a constant.
+
+PolyBench, large data set, seconds; the arrays are those of \flag{-O0}:
+
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Kernel & GCC, no interchange & GCC now & Clang, interchange \\
+\midrule
+3mm    & 1.91  & 0.42  & 0.35 \\
+2mm    & 1.28  & 0.87  & 0.21 \\
+gemver & 0.011 & 0.005 & 0.007 \\
+mvt    & 0.010 & 0.004 & 0.005 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Two differences from Clang:}
 
 \begin{itemize}
 \item This changes what \flag{-O3} does in GCC for every program; in
   Clang the pass is behind an option or a pragma.
 \item GCC does not take \texttt{d[i][j] *= beta} in front of the loop.
-\item GCC has no test at run time, so it does not take arrays that may
-  overlap: PolyBench's 2mm takes 1.27 seconds with GCC and 0.21 with
-  Clang.
+  That is the second nest of 2mm, and why GCC gains less there.
 \end{itemize}
 
-Checked with GCC's \path{execute.exp}, \path{tree-ssa.exp} and
-\path{vect.exp}: 44,956 passes; the six failures, all of
-\path{gcc.dg/vect/vect-alias-check-4.c}, are there without the change.
-The change is not in the Fedora packages built on 2~January 2027.
+Checked with GCC's \path{execute.exp}, \path{tree-ssa.exp},
+\path{vect.exp}, \path{ipa.exp} and \path{lto.exp}: 47,665 passes; the
+only failures, those of \path{gcc.dg/vect/vect-alias-check-4.c}, are
+there without the changes. A program that calls the products with
+arrays that overlap in five ways gives the results of \flag{-O0}. None
+of this is in the Fedora packages built on 2~January 2027.
 
 \section{Blocks that fit the cache: tiling}
 \label{sec:tiling}
@@ -476,7 +500,11 @@ Loop nests in a row: worth trying
   without such a pragma.
 \item Nests with different numbers stay apart, and so do a nest with a
   number and one without, also under \flag{-flto-loop-fusion}.
-\item GCC accepts the item and does nothing.
+\item \textbf{GCC does the same} since 3~January 2027. Its fusion pass
+  took innermost loops only; it now fuses the outer loops of two nests
+  and then the loops inside them. For nests it takes declared arrays
+  whose rows the two nests go through alike (\texttt{x[i][j]}), not
+  arrays reached through pointers.
 \end{itemize}
 
 \subsection{What was measured}
@@ -485,14 +513,14 @@ The three nests above, four arrays of 68~MB, 20 runs; the result is
 identical:
 
 \begin{center}
-\begin{tabular}{@{}lr@{}}
+\begin{tabular}{@{}lrr@{}}
 \toprule
-Grouping & Seconds \\
+Grouping & Clang, seconds & GCC, seconds \\
 \midrule
-as written: \{1\} \{2\} \{3\}     & 0.49 \\
-\{1 2\} \{3\}                       & 0.42 \\
-\{1\} \{2 3\}                       & 0.41 \\
-\{1 2 3\}                           & 0.32 \\
+as written: \{1\} \{2\} \{3\}     & 0.49 & 0.50 \\
+\{1 2\} \{3\}                       & 0.42 & 0.42 \\
+\{1\} \{2 3\}                       & 0.41 & 0.41 \\
+\{1 2 3\}                           & 0.32 & 0.29 \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -614,7 +642,7 @@ Option or pragma & What it does \\
   loop nest or one function. \texttt{nopolyhedral} keeps Polly away.
   Clang built with Polly; accepted by GCC. \\
 \texttt{\#pragma loopopt fuse\_group(}$N$\texttt{)} & Fuses the loop nests
-  of a function that have the same number. Clang; accepted by GCC. \\
+  of a function that have the same number. Clang and GCC. \\
 \flag{-flto-loop-advisor} (Clang) & The report, at link time, which
   includes ``Loop nests in a row''. \\
 \bottomrule
@@ -652,7 +680,7 @@ The advisor's report & \path{llvm/lib/Transforms/IPO/LoopAdvisor.cpp} \\
 The pragma & \path{clang/lib/Parse/ParsePragma.cpp},
   \path{clang/lib/CodeGen/CGLoopInfo.cpp} \\
 GCC & \path{gcc/gimple-loop-interchange.cc},
-  \path{gcc/c-family/c-pragma.cc} \\
+  \path{gcc/tree-loop-fuse.cc}, \path{gcc/c-family/c-pragma.cc} \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -670,7 +698,13 @@ Tests, in LLVM:
 \item \path{clang/test/CodeGen/pragma-loopopt.c}
 \end{itemize}
 
-In GCC: \path{gcc.dg/tree-ssa/loop-interchange-fp-1.c} and \path{-2.c}.
+Tests, in GCC, all in \path{gcc.dg/tree-ssa/}:
+
+\begin{itemize}
+\item \path{loop-interchange-fp-1.c} and \path{loop-interchange-fp-2.c}
+\item \path{loop-interchange-overlap-1.c}, \path{-2.c} and \path{-3.c}
+\item \path{loopopt-fuse-group-1.c}
+\end{itemize}
 
 The LLVM work is on the branch \texttt{loop-advisor} of
 \url{https://github.com/steleman/llvm-23.1.8}, the GCC work on the
@@ -687,8 +721,8 @@ branch \texttt{loop-work} of \url{https://github.com/steleman/gcc-16.2.1}.
   nests to try \texttt{polyhedral} on.
 \item \textbf{The search over groupings}, as a script.
 \item \textbf{GCC:} the start that is computed
-  (\texttt{d[i][j] *= beta}), a test at run time for arrays that may
-  overlap, and fusion groups in its own fusion pass.
+  (\texttt{d[i][j] *= beta}), and fusion of nests whose arrays are
+  reached through pointers.
 \item \textbf{Rows whose length is known only at run time.} The
   dependence analysis cannot always tell the elements apart.
 \item \textbf{The failing GCC test}

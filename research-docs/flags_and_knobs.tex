@@ -23,7 +23,7 @@ the remainder of runtime-unrolled loops, array remapping,\\
 and loop fusion at link time}
 \author{Stefan Teleman \texttt{<stefan.teleman@gmail.com>} \and
 Claude Fable 5.2 (Anthropic)}
-\date{2 January 2027}
+\date{3 January 2027}
 
 \begin{document}
 \maketitle
@@ -112,6 +112,46 @@ Two of the transformations in this document gave large gains, each on one
 program. This section has the numbers, before and after, and the exact
 commands. \textbf{Every option shown matters.} With one missing, the
 compiler does nothing different and says nothing, or only warns.
+
+\subsection{All the times in one table}
+\label{sec:times}
+
+x86-64, one thread, idle machine, seconds, the best of five runs. Each
+pair of columns is the program built without and with the option; the
+commands are in the two subsections that follow. The first pair was
+measured on 30~December 2026. The second pair is the same commands with
+the compilers as they are on 3~January 2027, after loop interchange, the
+pragma, the changes to the fusion passes and GCC's interchange at
+\flag{-O3} were added: \textbf{nothing has moved}, and the outputs are
+identical as before.
+
+\begin{center}
+\small
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+Program, \flag{-march=} & Compiler & Before, 30 Dec & After & Before, 3 Jan & After & Faster \\
+\midrule
+519.lbm\_r, \flag{native}      & Clang & 3.01 & 1.22 & 3.02 & 1.22 & 2.5 \\
+519.lbm\_r, \flag{native}      & GCC   & 2.60 & 1.50 & 2.60 & 1.50 & 1.7 \\
+libquantum, \flag{native}      & Clang & 3.05 & 1.24 & 3.05 & 1.24 & 2.5 \\
+libquantum, \flag{native}      & GCC   & 2.45 & 1.38 & 2.43 & 1.38 & 1.8 \\
+libquantum, \flag{corei7-avx}  & Clang & 2.51 & 1.82 & 2.50 & 1.82 & 1.4 \\
+libquantum, \flag{corei7-avx}  & GCC   & 2.54 & 2.05 & 2.51 & 2.05 & 1.2 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item \textbf{519.lbm\_r} is array remapping: \flag{-farray-remapping} in
+  Clang, \flag{-fremap-arrays} in GCC. The source remapped by hand takes
+  1.20 seconds with Clang and 1.48 with GCC.
+\item \textbf{libquantum} is loop fusion at link time, the option
+  \flag{-flto-loop-fusion}. Clang is also given
+  \flag{-fallow-store-data-races}, and GCC \flag{-fstore-loaded-memory}. The Intel compiler's
+  build of 2020, for \flag{-march=corei7-avx}, takes 1.48 seconds.
+\item For AArch64 there are instruction counts from emulation and no
+  times; they are with each program below.
+\end{itemize}
 
 \subsection{What has to be right}
 
@@ -1609,7 +1649,11 @@ by running each. Here the advisor lists the groupings
 \item Nests with different numbers stay apart, and so do a nest with a
   number and one without, also where \flag{-flto-loop-fusion} is given.
 \item The inner loops of two fused nests are fused in their turn.
-\item GCC accepts the item and does nothing.
+\item \textbf{GCC does the same} since 3~January 2027: its fusion pass
+  now takes loop nests, for declared arrays whose rows the nests go
+  through alike; arrays reached through pointers are not fused. The
+  three nests below take 0.50, 0.42, 0.41 and 0.29 seconds with GCC.
+  Test: \path{gcc.dg/tree-ssa/loopopt-fuse-group-1.c}.
 \end{itemize}
 
 \textbf{Measured:} the three nests above, 3000 by 3000 \texttt{double},
@@ -2500,8 +2544,17 @@ mvt    & 0.011 & 0.005 & 0.004 & 0.010 \\
 \end{center}
 
 The other 26 kernels are unchanged by the option, none is slower, and
-the full table is in Section~\ref{sec:polly}. GCC does not take these:
-its pass has no such test.
+the full table is in Section~\ref{sec:polly}.
+
+\textbf{In GCC} (3~January 2027) the interchange pass has the same test:
+the nest is versioned when loops are about to be interchanged.
+\flag{--param loop-interchange-max-overlap-checks=}$n$ is the most pairs
+tested (8); 0 turns it off. With it GCC takes 3mm in 0.42 seconds (1.91
+without interchange), 2mm in 0.87 (1.28), gemver in 0.005 (0.011) and
+mvt in 0.004 (0.010), with the arrays of \flag{-O0}. It gains less than
+Clang on 2mm because it does not take the nest that starts from
+\texttt{D[i][j] *= beta}. Tests:
+\path{gcc.dg/tree-ssa/loop-interchange-overlap-1.c} to \path{-3.c}.
 
 \textbf{Checked:}
 
@@ -2776,7 +2829,7 @@ Item & Says, as the option & Clang & GCC \\
   and its negative, for the loop nest of the loop & yes & yes \\
 \texttt{fuse\_group(}$N$\texttt{)} & Loop fusion of the nests of a
   function that have the same number (Section~\ref{sec:fuse-group}); no
-  option & yes & accepted \\
+  option & yes & yes \\
 \texttt{polyhedral}, \texttt{nopolyhedral} & Polly, for the loop nest of
   the loop (Section~\ref{sec:polly}); no option & yes, if built with
   Polly & accepted \\
