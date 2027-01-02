@@ -1190,8 +1190,8 @@ static vec<std::pair<unsigned, unsigned> > overlap_pairs;
    CHREC must be built of evolutions in loops of NEST with constant steps
    and with numbers of iterations that do not change in NEST.  */
 
-static bool
-chrec_bounds (tree chrec, class loop *nest, tree *low, tree *high)
+bool
+loop_nest_chrec_bounds (tree chrec, class loop *nest, tree *low, tree *high)
 {
   if (chrec == chrec_dont_know || chrec_contains_undetermined (chrec))
     return false;
@@ -1226,17 +1226,20 @@ chrec_bounds (tree chrec, class loop *nest, tree *low, tree *high)
   /* A step downwards is a large unsigned number.  */
   bool down = tree_int_cst_sign_bit (step);
   tree unused;
-  return (chrec_bounds (down ? last : first, nest, low, &unused)
-	  && chrec_bounds (down ? first : last, nest, &unused, high));
+  return (loop_nest_chrec_bounds (down ? last : first, nest, low, &unused)
+	  && loop_nest_chrec_bounds (down ? first : last, nest, &unused, high));
 }
 
-/* The array that DR is in and the range of addresses that it uses of it
-   in the loop nest NEST.  */
+/* The array that the memory reference REF of STMT is in, and the range of
+   addresses that it uses of it in the loop nest NEST: *BASE tells one
+   array from another, *LOW is the first address and *HIGH the one past
+   the last.  False if they are not known.  */
 
-static bool
-overlap_range (data_reference_p dr, class loop *nest, overlap_base *range)
+bool
+loop_nest_ref_range (tree ref, gimple *stmt, class loop *nest, tree *base,
+		     tree *low_p, tree *high_p)
 {
-  tree mem = DR_REF (dr);
+  tree mem = ref;
   while (handled_component_p (mem))
     mem = TREE_OPERAND (mem, 0);
   tree size = TYPE_SIZE_UNIT (TREE_TYPE (mem));
@@ -1246,23 +1249,23 @@ overlap_range (data_reference_p dr, class loop *nest, overlap_base *range)
   if (DECL_P (mem))
     {
       /* A declared array: all of it.  */
-      low = high = range->base = build_fold_addr_expr (mem);
+      low = high = *base = build_fold_addr_expr (mem);
     }
   else if (TREE_CODE (mem) == MEM_REF)
     {
       /* Through a pointer: the values that the pointer takes, and from
 	 each the extent of what it points to.  */
-      class loop *loop = gimple_bb (DR_STMT (dr))->loop_father;
+      class loop *loop = gimple_bb (stmt)->loop_father;
       tree ptr = TREE_OPERAND (mem, 0);
       tree ev = analyze_scalar_evolution (loop, ptr);
       ev = instantiate_scev (loop_preheader_edge (nest), loop, ev);
-      if (!chrec_bounds (ev, nest, &low, &high))
+      if (!loop_nest_chrec_bounds (ev, nest, &low, &high))
 	return false;
       tree start = initial_condition (ev), offset;
       STRIP_NOPS (start);
-      split_constant_offset (start, &range->base, &offset);
-      STRIP_NOPS (range->base);
-      if (!POINTER_TYPE_P (TREE_TYPE (range->base)))
+      split_constant_offset (start, base, &offset);
+      STRIP_NOPS (*base);
+      if (!POINTER_TYPE_P (TREE_TYPE (*base)))
 	return false;
       tree memoff = fold_convert (sizetype, TREE_OPERAND (mem, 1));
       low = fold_build_pointer_plus (low, memoff);
@@ -1270,10 +1273,19 @@ overlap_range (data_reference_p dr, class loop *nest, overlap_base *range)
     }
   else
     return false;
-  range->low = fold_convert (ptr_type_node, low);
-  range->high = fold_convert (ptr_type_node,
-			      fold_build_pointer_plus (high, size));
+  *low_p = fold_convert (ptr_type_node, low);
+  *high_p = fold_convert (ptr_type_node,
+			  fold_build_pointer_plus (high, size));
   return true;
+}
+
+/* The same for a data reference.  */
+
+static bool
+overlap_range (data_reference_p dr, class loop *nest, overlap_base *range)
+{
+  return loop_nest_ref_range (DR_REF (dr), DR_STMT (dr), nest, &range->base,
+			      &range->low, &range->high);
 }
 
 /* A and B have a dependence of which nothing is known.  If they are in

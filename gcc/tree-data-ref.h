@@ -789,4 +789,10 @@ lambda_matrix_new (int m, int n, struct obstack *lambda_obstack)
   return mat;
 }
 
+/* In gimple-loop-interchange.cc: the range of a value and of the addresses
+   of a memory reference in a whole loop nest.  */
+extern bool loop_nest_chrec_bounds (tree, class loop *, tree *, tree *);
+extern bool loop_nest_ref_range (tree, gimple *, class loop *, tree *,
+				 tree *, tree *);
+
 #endif  /* GCC_TREE_DATA_REF_H  */
