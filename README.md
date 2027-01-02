@@ -13,7 +13,7 @@ proposed to the GCC project.
 | Branch | Contents |
 |---|---|
 | `main` | The tarball, Fedora's patches, and the nine patches of the large code model series. The first set of RPMs (`lpic1`) was built from it. |
-| `loop-work` | `main` plus twelve patches for loop optimizations: array remapping, loop fusion at link time, loop unfolding, three supporting options, `#pragma loopopt`, and loop interchange of the matrix product. The current RPMs (`lpic2.loop1`) are built from the first nine. |
+| `loop-work` | `main` plus fourteen patches for loop optimizations: array remapping, loop fusion at link time, loop unfolding, three supporting options, `#pragma loopopt`, and loop interchange of the matrix product. The current RPMs (`lpic2.loop1`) are built from the first nine. |
 | `research-docs` | The documents (LaTeX and PDF) that describe the loop work in GCC and LLVM. No source. |
 
 ## How `main` is built up
@@ -47,9 +47,9 @@ linker that implement the same sequences:
 
 ## The loop work on this branch
 
-This branch, `loop-work`, is `main` plus twelve commits. The current RPMs
-are built from the first nine; the last three (2 January 2027) are not
-in them.
+This branch, `loop-work`, is `main` plus fourteen commits. The current RPMs
+are built from the first nine; the last five (2 and 3 January 2027) are
+not in them.
 
 | Option | What it does |
 |---|---|
@@ -65,8 +65,13 @@ or one array: `unfold`, `nounfold`, `interchange`, `nointerchange`,
 `overlap_checks(N)`, `fuse`, `nofuse`, `remap`, `noremap`, in front of a
 loop or a function, or for a region between `push` and `pop`. It is
 implemented for C, and its spelling is shared with Clang; Clang's own
-items, such as `polyhedral` and `fuse_group(N)`, are accepted and do
-nothing.
+items, such as `polyhedral`, are accepted and do nothing.
+
+`#pragma loopopt fuse_group(N)` (patch 0013) in front of loop nests of
+one function that follow one another: those with the same number are
+fused, without an option. The fusion pass now takes loop nests, for
+declared arrays whose rows the nests go through alike. Three nests of
+3000 x 3000 doubles: 0.50 s apart, 0.29 s fused.
 
 **Loop interchange of the matrix product** (patch 0010) needs no option:
 it changes the interchange pass that `-O3` already runs. The pass refused
@@ -76,7 +81,13 @@ reassociated, and it is now taken. 1024 x 1024 doubles: 0.78 s to 0.17 s,
 with the results of `-O0` to the last bit. Unlike the options above, this
 changes what `-O3` does for every program.
 
-The twelve commits are also in `loop-patches/` as patch files. The first
+**Arrays that may overlap** (patch 0014): a loop nest whose arrays are
+reached through pointers is interchanged in a version that runs if a test
+at run time finds the arrays apart; a copy of the nest as it was runs
+otherwise. `--param loop-interchange-max-overlap-checks=0` turns the test
+off. PolyBench 3mm: 1.91 s to 0.42 s.
+
+The fourteen commits are also in `loop-patches/` as patch files. The first
 nine are in `rpm/loop-patches/` under the names that the spec file gives
 them.
 

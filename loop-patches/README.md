@@ -1,6 +1,6 @@
 # The loop work, as patch files
 
-The twelve patches of the loop work for GCC 16.2.1, in `-p1` form. They are
+The fourteen patches of the loop work for GCC 16.2.1, in `-p1` form. They are
 the same changes as the commits on this branch that follow `main`, written
 out with `git format-patch`, and they apply in order to the tree of `main`
 (`git am`, or `patch -p1`).
@@ -19,6 +19,8 @@ out with `git format-patch`, and they apply in order to the tree of `main`
 | 0010 | tree-optimization: Interchange loops with a simple FP reduction |
 | 0011 | c: `#pragma loopopt`: accept `polyhedral` and `nopolyhedral` |
 | 0012 | c: `#pragma loopopt`: accept `fuse_group(N)` |
+| 0013 | tree-optimization: `#pragma loopopt fuse_group(N)`, and fusion of loop nests |
+| 0014 | tree-optimization: Interchange loops behind a run-time test for overlap |
 
 Each patch begins with its description and its ChangeLog entries. The
 patches of the large code model series, which `main` already has, are in

@@ -1,0 +1,574 @@
+From 6107e1b8e47ec66bcb4ce71f4dac0331a2429fe8 Mon Sep 17 00:00:00 2001
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Date: Sat, 2 Jan 2027 09:27:21 -0500
+Subject: [PATCH 13/14] tree-optimization: #pragma loopopt fuse_group(N), and
+ fusion of loop nests
+
+"#pragma loopopt fuse_group(N)" in front of a loop or a loop nest: the
+loops of one function that follow one another and were given the same N
+are fused.  No option is needed.  Loops that were given different
+numbers stay apart, and so do a loop with a number and one without, also
+with -flto-loop-fusion.  Until now the item was accepted and did
+nothing.
+
+The loop fusion pass took innermost loops only.  It now takes loops that
+have loops inside them: the outer loops are fused first and the inner
+loops, which then follow one another, in their turn.  For two loop nests
+it is right if, for every store in one and load or store in the other,
+the two cannot be to the same memory, or go in each iteration of the
+outer loops to a part of one declared array that no other iteration goes
+to: the same subscript in both, a function of the counter of the outer
+loop alone, as the row "i" of "x[i][j]" is.  Arrays that are reached
+through pointers are not taken.
+
+Two counters with the same start and step become one when loops are
+fused, so that the loops inside can be seen to go to the same rows.
+What the pragma said about a loop is kept on the fused loop, which the
+loop structure finds anew.
+
+The group is kept in the loopopt field of the loop, in eight bits; the
+N of overlap_checks(N) now has thirteen.
+
+Three nests of 3000 x 3000 doubles over four arrays, x86-64, -O3
+-march=native, one thread: 0.50 s apart, 0.42 s and 0.41 s with two of
+them fused, 0.29 s with all three; the results are the same.  libquantum
+with -flto-loop-fusion: 84 fusions and the same output, as before.
+
+gcc/ChangeLog:
+
+	* tree-core.h (LOOPOPT_OVERLAP_CHECKS_MASK, LOOPOPT_OVERLAP_CHECKS)
+	(LOOPOPT_FUSE_GROUP_SHIFT, LOOPOPT_FUSE_GROUP_MASK)
+	(LOOPOPT_FUSE_GROUP): New.
+	* tree-vect-data-refs.cc (vect_max_alias_checks)
+	(vect_prune_runtime_alias_test_list): Use LOOPOPT_OVERLAP_CHECKS.
+	* tree-loop-fuse.cc (analyze): Take loops that are not innermost.
+	(independent_or_in_same_row, fuse_group): New.
+	(can_fuse): Use the former for loop nests.
+	(fuse): Make equal counters one.
+	(fuse_loops): Take all loops; fuse only within a group; keep the
+	loopopt of the first loop.
+	(pass_loop_fuse::gate): Run without -flto-loop-fusion.
+	(pass_loop_fuse::execute): Then take only the loops with a group.
+	* doc/extend.texi (Loop-Specific Pragmas): Document fuse_group.
+
+gcc/c-family/ChangeLog:
+
+	* c-pragma.cc (loopopt_add): Treat the two numbers separately.
+	(handle_pragma_loopopt): Record the group of fuse_group; limit the
+	number of overlap_checks.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.dg/tree-ssa/loopopt-fuse-group-1.c: New test.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ gcc/c-family/c-pragma.cc                      |  23 ++-
+ gcc/doc/extend.texi                           |  12 +-
+ .../gcc.dg/tree-ssa/loopopt-fuse-group-1.c    |  76 ++++++++
+ gcc/tree-core.h                               |  10 +-
+ gcc/tree-loop-fuse.cc                         | 180 +++++++++++++++---
+ gcc/tree-vect-data-refs.cc                    |   6 +-
+ 6 files changed, 269 insertions(+), 38 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/tree-ssa/loopopt-fuse-group-1.c
+
+diff --git a/gcc/c-family/c-pragma.cc b/gcc/c-family/c-pragma.cc
+index 5847bbfb8..0e1203e9e 100644
+--- a/gcc/c-family/c-pragma.cc
++++ b/gcc/c-family/c-pragma.cc
+@@ -1139,7 +1139,7 @@ handle_pragma_target(cpp_reader *)
+    The spelling is shared with Clang, so that a source file needs no
+    #ifdef, and Clang's items are accepted and do nothing here:
+    unroll_remainder(loop|chain|binary|table), unroll_min_trip(N), split,
+-   nosplit, polyhedral, nopolyhedral, fuse_group(N).
++   nosplit, polyhedral, nopolyhedral.
+ 
+    It is implemented for C.  */
+ 
+@@ -1162,13 +1162,17 @@ static location_t loopopt_next_loop_loc;
+ static void
+ loopopt_add (loopopt_info *to, const loopopt_info &from)
+ {
+-  const unsigned low = (1u << LOOPOPT_OVERLAP_CHECKS_SHIFT) - 1;
++  const unsigned checks = (LOOPOPT_OVERLAP_CHECKS_MASK
++			   << LOOPOPT_OVERLAP_CHECKS_SHIFT);
++  const unsigned group = LOOPOPT_FUSE_GROUP_MASK << LOOPOPT_FUSE_GROUP_SHIFT;
+   if (from.loop & (LOOPOPT_UNFOLD | LOOPOPT_NOUNFOLD))
+     to->loop &= ~(LOOPOPT_UNFOLD | LOOPOPT_NOUNFOLD);
+   if (from.loop & (LOOPOPT_INTERCHANGE | LOOPOPT_NOINTERCHANGE))
+     to->loop &= ~(LOOPOPT_INTERCHANGE | LOOPOPT_NOINTERCHANGE);
+-  if (from.loop & ~low)
+-    to->loop &= low;
++  if (from.loop & checks)
++    to->loop &= ~checks;
++  if (from.loop & group)
++    to->loop &= ~group;
+   to->loop |= from.loop;
+   if (from.fuse)
+     to->fuse = from.fuse;
+@@ -1244,7 +1248,7 @@ handle_pragma_loopopt (cpp_reader *)
+ 
+       if (!strcmp (name, "overlap_checks"))
+ 	{
+-	  if (!number)
++	  if (!number || tree_to_uhwi (arg) >= LOOPOPT_OVERLAP_CHECKS_MASK)
+ 	    {
+ 	      warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
+ 			  "expected %<overlap_checks(N)%> with N a number; "
+@@ -1282,14 +1286,15 @@ handle_pragma_loopopt (cpp_reader *)
+ 	}
+       else if (!strcmp (name, "fuse_group"))
+ 	{
+-	  /* Clang's.  */
+-	  if (!number)
++	  if (!number || tree_to_uhwi (arg) >= LOOPOPT_FUSE_GROUP_MASK)
+ 	    {
+ 	      warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
+-			  "expected %<fuse_group(N)%> with N a number; "
+-			  "ignored");
++			  "expected %<fuse_group(N)%> with N a number below "
++			  "255; ignored");
+ 	      return;
+ 	    }
++	  info.loop |= ((unsigned) tree_to_uhwi (arg) + 1)
++		       << LOOPOPT_FUSE_GROUP_SHIFT;
+ 	}
+       else if (arg_type != CPP_EOF)
+ 	{
+diff --git a/gcc/doc/extend.texi b/gcc/doc/extend.texi
+index a3732dd3b..e794af9c9 100644
+--- a/gcc/doc/extend.texi
++++ b/gcc/doc/extend.texi
+@@ -10810,6 +10810,16 @@ caution given for that option applies.
+ @item overlap_checks(@var{n})
+ The number of run-time tests for overlap that the vectorizer may give the
+ loop, as @option{-fruntime-overlap-check=@var{n}}.
++@item fuse_group(@var{n})
++In front of a loop or a loop nest.  Loops of one function that follow one
++another and were given the same @var{n}, a number below 255, are fused:
++they run as one loop, if they have the same number of iterations and no
++iteration of a later loop depends on a later iteration of an earlier one.
++For loop nests that is known where the loops go through the same rows of
++declared arrays.  No option is needed.  Loops that were given different
++numbers stay apart, and so do a loop with a number and one without, also
++with @option{-flto-loop-fusion}.
++
+ @item fuse
+ @itemx nofuse
+ For a function: with @option{-flto-loop-fusion}, a function with
+@@ -10828,7 +10838,7 @@ items cannot be given with @code{push}.
+ The spelling is shared with Clang, and the items that only Clang acts on
+ are accepted and ignored: @code{unroll_remainder(@var{layout})},
+ @code{unroll_min_trip(@var{n})}, @code{split}, @code{nosplit},
+-@code{polyhedral}, @code{nopolyhedral} and @code{fuse_group(@var{n})}.  A
++@code{polyhedral} and @code{nopolyhedral}.  A
+ pragma that is not understood is ignored with a warning
+ (@option{-Wpragmas}).
+ 
+diff --git a/gcc/testsuite/gcc.dg/tree-ssa/loopopt-fuse-group-1.c b/gcc/testsuite/gcc.dg/tree-ssa/loopopt-fuse-group-1.c
+new file mode 100644
+index 000000000..263fc7813
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/tree-ssa/loopopt-fuse-group-1.c
+@@ -0,0 +1,76 @@
++/* "#pragma loopopt fuse_group(N)": loop nests of one function that follow
++   one another and have the same number are fused, without
++   -flto-loop-fusion; first the outer loops, then the loops inside them.
++   Nests with different numbers, and a nest with a number and one without,
++   stay apart.  */
++/* { dg-do run } */
++/* { dg-options "-O2 -fno-tree-vectorize -fdump-tree-lfuse-details" } */
++/* { dg-require-effective-target size32plus } */
++
++#define N 200
++double a[N][N], b[N][N], c[N][N], d[N][N], e[N][N];
++
++__attribute__((noipa)) void
++groups (void)
++{
++#pragma loopopt fuse_group(1)
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      a[i][j] = b[i][j] * 2.0 + 1.0;
++#pragma loopopt fuse_group(1)
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      c[i][j] = a[i][j] * a[i][j];
++#pragma loopopt fuse_group(2)
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      d[i][j] = c[i][j] + b[i][j];
++  /* No number.  */
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      e[i][j] = d[i][j] - a[i][j];
++}
++
++/* The second nest reads the row below the one that the first has just
++   written, so it must not run before the first has finished it.  */
++__attribute__((noipa)) void
++next_row (void)
++{
++#pragma loopopt fuse_group(3)
++  for (int i = 0; i < N - 1; i++)
++    for (int j = 0; j < N; j++)
++      a[i][j] = b[i][j] + 3.0;
++#pragma loopopt fuse_group(3)
++  for (int i = 0; i < N - 1; i++)
++    for (int j = 0; j < N; j++)
++      c[i][j] = a[i + 1][j];
++}
++
++int
++main (void)
++{
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      b[i][j] = ((i * 7 + j) % 13) / 8.0;
++  groups ();
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      {
++	double x = b[i][j] * 2.0 + 1.0;
++	if (a[i][j] != x || c[i][j] != x * x || d[i][j] != x * x + b[i][j]
++	    || e[i][j] != x * x + b[i][j] - x)
++	  __builtin_abort ();
++      }
++  next_row ();
++  for (int i = 0; i < N - 1; i++)
++    for (int j = 0; j < N; j++)
++      if (c[i][j] != (i + 1 < N - 1 ? b[i + 1][j] + 3.0
++		      : b[i + 1][j] * 2.0 + 1.0))
++	__builtin_abort ();
++  return 0;
++}
++
++/* The outer loops of the first two nests, and then their inner loops.  */
++/* { dg-final { scan-tree-dump-times "loops \[0-9\]+ and \[0-9\]+ fused" 2 "lfuse" } } */
++/* { dg-final { scan-tree-dump "not in one fusion group with the next loop" "lfuse" } } */
++/* { dg-final { scan-tree-dump "the next loop may depend on a later iteration" "lfuse" } } */
+diff --git a/gcc/tree-core.h b/gcc/tree-core.h
+index beb3f3f1b..94a8f8b66 100644
+--- a/gcc/tree-core.h
++++ b/gcc/tree-core.h
+@@ -1079,8 +1079,16 @@ enum annot_expr_kind {
+ #define LOOPOPT_UNCONDITIONAL_STORES	4
+ #define LOOPOPT_INTERCHANGE		8
+ #define LOOPOPT_NOINTERCHANGE		16
+-/* From this bit on: the N of overlap_checks(N), plus one.  */
++/* From this bit on, in 13 bits: the N of overlap_checks(N), plus one.  */
+ #define LOOPOPT_OVERLAP_CHECKS_SHIFT	8
++#define LOOPOPT_OVERLAP_CHECKS_MASK	0x1fffu
++#define LOOPOPT_OVERLAP_CHECKS(X) \
++  (((X) >> LOOPOPT_OVERLAP_CHECKS_SHIFT) & LOOPOPT_OVERLAP_CHECKS_MASK)
++/* From this bit on, in 8 bits: the N of fuse_group(N), plus one.  */
++#define LOOPOPT_FUSE_GROUP_SHIFT	21
++#define LOOPOPT_FUSE_GROUP_MASK		0xffu
++#define LOOPOPT_FUSE_GROUP(X) \
++  (((X) >> LOOPOPT_FUSE_GROUP_SHIFT) & LOOPOPT_FUSE_GROUP_MASK)
+ 
+ /* The kind of a TREE_CLOBBER_P CONSTRUCTOR node.  Other than _UNDEF, these are
+    in roughly sequential order.  */
+diff --git a/gcc/tree-loop-fuse.cc b/gcc/tree-loop-fuse.cc
+index 04727d0aa..09102f913 100644
+--- a/gcc/tree-loop-fuse.cc
++++ b/gcc/tree-loop-fuse.cc
+@@ -110,8 +110,6 @@ no (class loop *loop, const char *why)
+ static bool
+ analyze (class loop *loop, fuse_loop *fl)
+ {
+-  if (loop->inner)
+-    return no (loop, "not innermost");
+   fl->loop = loop;
+   fl->header = loop->header;
+   fl->exit = single_exit (loop);
+@@ -341,6 +339,67 @@ independent_or_in_step (gimple *a, class loop *la, gimple *b, class loop *lb)
+   return ok;
+ }
+ 
++/* For loops that have loops inside them.  Do A in LA and B in LB go, in
++   each iteration of LA and LB, to a part of one array that no other
++   iteration goes to, or never to the same memory?  The part is a
++   subscript: the same one of the same declared array in both, a function
++   of the counter of LA and of LB alone that is the same in both, as the
++   row "i" of "x[i][j]" is.  */
++
++static bool
++independent_or_in_same_row (gimple *a, class loop *la, gimple *b,
++			    class loop *lb)
++{
++  tree ra = memory_ref (a), rb = memory_ref (b);
++  if (!refs_may_alias_p (ra, rb))
++    return true;
++  data_reference_p da
++    = create_data_ref (loop_preheader_edge (la), loop_containing_stmt (a),
++		       ra, a, !gimple_vdef (a), false);
++  data_reference_p db
++    = create_data_ref (loop_preheader_edge (lb), loop_containing_stmt (b),
++		       rb, b, !gimple_vdef (b), false);
++  bool ok = false;
++  if (DR_BASE_OBJECT (da) && DR_BASE_OBJECT (db)
++      /* A declared array: the analysis writes it as MEM[&array].  */
++      && (DECL_P (DR_BASE_OBJECT (da))
++	  || (TREE_CODE (DR_BASE_OBJECT (da)) == MEM_REF
++	      && TREE_CODE (TREE_OPERAND (DR_BASE_OBJECT (da), 0)) == ADDR_EXPR
++	      && DECL_P (TREE_OPERAND (TREE_OPERAND (DR_BASE_OBJECT (da), 0),
++				       0))
++	      && integer_zerop (TREE_OPERAND (DR_BASE_OBJECT (da), 1))))
++      && operand_equal_p (DR_BASE_OBJECT (da), DR_BASE_OBJECT (db), 0)
++      && DR_NUM_DIMENSIONS (da) == DR_NUM_DIMENSIONS (db))
++    for (unsigned i = 0; i < DR_NUM_DIMENSIONS (da) && !ok; ++i)
++      {
++	tree fa = DR_ACCESS_FN (da, i), fb = DR_ACCESS_FN (db, i);
++	ok = (TREE_CODE (fa) == POLYNOMIAL_CHREC
++	      && TREE_CODE (fb) == POLYNOMIAL_CHREC
++	      && CHREC_VARIABLE (fa) == (unsigned) la->num
++	      && CHREC_VARIABLE (fb) == (unsigned) lb->num
++	      && TREE_CODE (CHREC_LEFT (fa)) == INTEGER_CST
++	      && TREE_CODE (CHREC_RIGHT (fa)) == INTEGER_CST
++	      && !integer_zerop (CHREC_RIGHT (fa))
++	      && operand_equal_p (CHREC_LEFT (fa), CHREC_LEFT (fb), 0)
++	      && operand_equal_p (CHREC_RIGHT (fa), CHREC_RIGHT (fb), 0));
++      }
++  free_data_ref (da);
++  free_data_ref (db);
++  return ok;
++}
++
++/* The group that "#pragma loopopt fuse_group(N)" gave LOOP or a loop
++   around it, plus one; 0 if none.  */
++
++static unsigned
++fuse_group (class loop *loop)
++{
++  for (; loop && loop->num; loop = loop_outer (loop))
++    if (unsigned group = LOOPOPT_FUSE_GROUP (loop->loopopt))
++      return group;
++  return 0;
++}
++
+ /* May FIRST and SECOND be fused, with BETWEEN between them?  */
+ 
+ static bool
+@@ -386,10 +445,12 @@ can_fuse (const fuse_loop &first, const fuse_loop &second,
+ 	}
+     }
+ 
++  bool nests = l1->inner || l2->inner;
+   for (gimple *a : m1)
+     for (gimple *b : m2)
+       if ((gimple_vdef (a) || gimple_vdef (b))
+-	  && !independent_or_in_step (a, l1, b, l2))
++	  && !(nests ? independent_or_in_same_row (a, l1, b, l2)
++	       : independent_or_in_step (a, l1, b, l2)))
+ 	return no (l1, "the next loop may depend on a later iteration");
+   return true;
+ }
+@@ -420,18 +481,56 @@ fuse (const fuse_loop &first, const fuse_loop &second,
+       gsi_next (&gsi);
+     }
+ 
+-  /* The phis of the second header move to the first.  */
++  /* The phis of the second header move to the first.  A counter that
++     the first loop has as well, with the same start and step, is that
++     counter from now on: the loops inside two fused loops can then be
++     seen to go to the same rows.  */
+   struct moved { tree result, init, next; };
+   auto_vec<moved> phis;
++  auto_vec<std::pair<tree, tree> > same_counter;
+   for (gphi_iterator gsi = gsi_start_phis (h2); !gsi_end_p (gsi);)
+     {
+       gphi *phi = gsi.phi ();
+-      if (!virtual_operand_p (gimple_phi_result (phi)))
+-	phis.safe_push ({ gimple_phi_result (phi),
+-			  PHI_ARG_DEF_FROM_EDGE (phi, second.entry),
+-			  PHI_ARG_DEF_FROM_EDGE (phi, second.latch) });
++      tree res = gimple_phi_result (phi);
++      if (!virtual_operand_p (res))
++	{
++	  tree twin = NULL_TREE;
++	  affine_iv iv2;
++	  if (simple_iv (second.loop, second.loop, res, &iv2, false))
++	    for (auto &p : latch_args)
++	      {
++		tree res1 = gimple_phi_result (p.first);
++		affine_iv iv1;
++		if (types_compatible_p (TREE_TYPE (res1), TREE_TYPE (res))
++		    && simple_iv (first.loop, first.loop, res1, &iv1, false)
++		    && operand_equal_p (iv1.base, iv2.base, 0)
++		    && operand_equal_p (iv1.step, iv2.step, 0))
++		  {
++		    twin = res1;
++		    break;
++		  }
++	      }
++	  if (twin)
++	    same_counter.safe_push (std::make_pair (res, twin));
++	  else
++	    phis.safe_push ({ res,
++			      PHI_ARG_DEF_FROM_EDGE (phi, second.entry),
++			      PHI_ARG_DEF_FROM_EDGE (phi, second.latch) });
++	}
+       remove_phi_node (&gsi, false);
+     }
++  for (auto &p : same_counter)
++    {
++      imm_use_iterator iter;
++      gimple *use_stmt;
++      use_operand_p use_p;
++      FOR_EACH_IMM_USE_STMT (use_stmt, iter, p.first)
++	{
++	  FOR_EACH_IMM_USE_ON_STMT (use_p, iter)
++	    SET_USE (use_p, p.second);
++	  update_stmt (use_stmt);
++	}
++    }
+ 
+   /* A memory phi between the loops has one argument: what uses it uses
+      that.  Memory is renamed afterwards, but not names that are gone.  */
+@@ -493,27 +592,45 @@ fuse (const fuse_loop &first, const fuse_loop &second,
+     }
+ }
+ 
++/* Fuses the loops of FUN that can be fused; if ONLY_GROUPS, only those
++   that "#pragma loopopt fuse_group" gave the same group.  Loops that were
++   given different groups, and a loop with a group and one without, stay
++   apart in any case.  */
++
+ unsigned
+-fuse_loops (function *fun)
++fuse_loops (function *fun, bool only_groups)
+ {
+   unsigned fused = 0;
+   bool again = true;
+   while (again)
+     {
+       again = false;
+-      for (auto loop : loops_list (fun, LI_ONLY_INNERMOST))
++      for (auto loop : loops_list (fun, 0))
+ 	{
+ 	  fuse_loop first, second;
+ 	  auto_vec<basic_block> between;
++	  if (only_groups && !fuse_group (loop))
++	    continue;
+ 	  if (!analyze (loop, &first))
+ 	    continue;
+ 	  class loop *next = next_loop (first, &between);
+-	  if (!next || next == loop || !analyze (next, &second)
++	  if (!next || next == loop)
++	    continue;
++	  if (fuse_group (loop) != fuse_group (next))
++	    {
++	      no (loop, "not in one fusion group with the next loop");
++	      continue;
++	    }
++	  if (!analyze (next, &second)
+ 	      || !can_fuse (first, second, between))
+ 	    continue;
+ 	  if (dump_file)
+ 	    fprintf (dump_file, "loop-fuse: loops %d and %d fused\n",
+ 		     loop->num, next->num);
++	  /* The loop that results is found anew below, and what the
++	     pragma said about the first loop would be lost with it.  */
++	  basic_block header = first.header;
++	  unsigned loopopt = loop->loopopt;
+ 	  fuse (first, second, between);
+ 	  fused++;
+ 
+@@ -525,6 +642,8 @@ fuse_loops (function *fun)
+ 	  update_ssa (TODO_update_ssa_only_virtuals);
+ 	  cleanup_tree_cfg ();
+ 	  scev_reset ();
++	  if (header->loop_father->header == header)
++	    header->loop_father->loopopt |= loopopt;
+ 	  again = true;
+ 	  break;
+ 	}
+@@ -554,7 +673,7 @@ public:
+ 
+   bool gate (function *) final override
+   {
+-    return optimize && flag_lto_loop_fusion;
++    return optimize;
+   }
+ 
+   unsigned int execute (function *fun) final override
+@@ -564,25 +683,40 @@ public:
+        it are taken.  */
+     if (lookup_attribute ("loopopt nofuse", DECL_ATTRIBUTES (fun->decl)))
+       return 0;
+-    static int selected = -1;
+-    if (selected < 0)
++    bool all = flag_lto_loop_fusion;
++    if (all)
++      {
++	static int selected = -1;
++	if (selected < 0)
++	  {
++	    selected = 0;
++	    cgraph_node *node;
++	    FOR_EACH_FUNCTION (node)
++	      if (lookup_attribute ("loopopt fuse",
++				    DECL_ATTRIBUTES (node->decl)))
++		selected = 1;
++	  }
++	if (selected
++	    && !lookup_attribute ("loopopt fuse", DECL_ATTRIBUTES (fun->decl)))
++	  all = false;
++      }
++    /* Without the option, and for a function that the option leaves out,
++       only the loops that "#pragma loopopt fuse_group" names.  */
++    if (!all)
+       {
+-	selected = 0;
+-	cgraph_node *node;
+-	FOR_EACH_FUNCTION (node)
+-	  if (lookup_attribute ("loopopt fuse", DECL_ATTRIBUTES (node->decl)))
+-	    selected = 1;
++	bool groups = false;
++	for (auto loop : loops_list (fun, 0))
++	  groups |= LOOPOPT_FUSE_GROUP (loop->loopopt) != 0;
++	if (!groups)
++	  return 0;
+       }
+-    if (selected
+-	&& !lookup_attribute ("loopopt fuse", DECL_ATTRIBUTES (fun->decl)))
+-      return 0;
+ 
+     loop_optimizer_init (LOOPS_NORMAL | LOOPS_HAVE_RECORDED_EXITS);
+     unsigned fused = 0;
+     if (number_of_loops (fun) > 2)
+       {
+ 	scev_initialize ();
+-	fused = fuse_loops (fun);
++	fused = fuse_loops (fun, !all);
+ 	scev_finalize ();
+       }
+     loop_optimizer_finalize ();
+diff --git a/gcc/tree-vect-data-refs.cc b/gcc/tree-vect-data-refs.cc
+index 3a7d7c488..6b536a105 100644
+--- a/gcc/tree-vect-data-refs.cc
++++ b/gcc/tree-vect-data-refs.cc
+@@ -254,8 +254,7 @@ static unsigned
+ vect_max_alias_checks (loop_vec_info loop_vinfo)
+ {
+   /* "#pragma loopopt overlap_checks(N)" comes first.  */
+-  unsigned said = (LOOP_VINFO_LOOP (loop_vinfo)->loopopt
+-		   >> LOOPOPT_OVERLAP_CHECKS_SHIFT);
++  unsigned said = LOOPOPT_OVERLAP_CHECKS (LOOP_VINFO_LOOP (loop_vinfo)->loopopt);
+   if (said)
+     return said - 1;
+   if (flag_runtime_overlap_check >= 0)
+@@ -4475,8 +4474,7 @@ vect_prune_runtime_alias_test_list (loop_vec_info loop_vinfo)
+      it is; the default is lower with the cheap cost model.  */
+   unsigned limit = vect_max_alias_checks (loop_vinfo);
+   if (flag_runtime_overlap_check < 0
+-      && !(LOOP_VINFO_LOOP (loop_vinfo)->loopopt
+-	   >> LOOPOPT_OVERLAP_CHECKS_SHIFT)
++      && !LOOPOPT_OVERLAP_CHECKS (LOOP_VINFO_LOOP (loop_vinfo)->loopopt)
+       && loop_cost_model (LOOP_VINFO_LOOP (loop_vinfo)) == VECT_COST_MODEL_CHEAP)
+     limit = limit * 6 / 10;
+   if (count > limit)
+-- 
+2.52.0
+
