@@ -1,6 +1,6 @@
 # The loop work, as patch files
 
-The twenty-two patches of the loop work for GCC 16.2.1, in `-p1` form. They are
+The twenty-three patches of the loop work for GCC 16.2.1, in `-p1` form. They are
 the same changes as the commits on this branch that follow `main`, written
 out with `git format-patch`, and they apply in order to the tree of `main`
 (`git am`, or `patch -p1`).
@@ -29,6 +29,7 @@ out with `git format-patch`, and they apply in order to the tree of `main`
 | 0020 | tree-optimization: Fusing through pointers: a loop that is not taken leaves no tests (corrects an internal error of 0018) |
 | 0021 | contrib: `fuse-group-search.py`, to measure every grouping of loop nests |
 | 0022 | tree-optimization: Interchange: the TLB rule takes the page size and the TLB of the machine |
+| 0023 | tree-optimization: Interchange: the TLB rule is for one column |
 
 Each patch begins with its description and its ChangeLog entries. The
 patches of the large code model series, which `main` already has, are in

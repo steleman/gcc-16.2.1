@@ -1,0 +1,199 @@
+From ffafe994a82cfab410d53b8502d8525e3aa1e637 Mon Sep 17 00:00:00 2001
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Date: Sat, 2 Jan 2027 16:18:12 -0500
+Subject: [PATCH] tree-optimization: Interchange: the TLB rule is for one
+ column
+
+Loop interchange that would make a floating-point sum of the inner loop
+is refused if the inner loop touches few pages, because the loop as it
+is may be vectorized.  PolyBench's syr2k, whose inner loop goes down a
+column of two arrays, was refused up to 768 rows though it gains from
+500 on.
+
+Measured with a kernel made for it, c[i][j] += a1[j][k] * b1[i][k] with
+one, two or three such terms, at ten sizes, as the time as written over
+the time interchanged:
+
+  rows   one column   two   three
+   200      0.60     1.04   1.32
+   650      0.74     1.33   1.64
+  1000      0.83     1.57   7.42
+  1300      0.81     5.27   6.85
+  2000      1.02     5.79   6.55
+
+The TLB gives out at the same place for all three, where the columns
+together are on some 2,000 pages.  Below that the loop as written wins
+only with one column; with two or three it gains little from being
+vectorized and interchange is faster at every size.
+
+So the rule now refuses only an inner loop that goes down a column of
+one array.  And the pages of an array are counted once: the loop around
+the inner one is unrolled and jammed before interchange is looked at,
+which leaves two references to neighbouring columns of one array, on
+the same pages, that were counted twice.
+
+syr2k is now interchanged at every size: 8% slower at 300 rows (0.03 s),
+faster from 500 on.  syrk is left alone up to 1,500 rows as before.  No
+kernel of PolyBench changes at its LARGE size, and all 30 give the
+arrays of -O0.  All of check-gcc: 216,398 passes, and the failures of
+the tree before the loop work.
+
+gcc/ChangeLog:
+
+	* gimple-loop-interchange.cc (should_interchange_loops): Count the
+	pages of an array once, and refuse only a loop that goes down a
+	column of one array.
+	* params.opt (loop-interchange-tlb-entries): Say so.
+	* doc/params.texi (loop-interchange-tlb-entries): Likewise.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.dg/tree-ssa/loop-interchange-tlb-5.c: New test.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ gcc/doc/params.texi                           |  6 ++-
+ gcc/gimple-loop-interchange.cc                | 49 +++++++++++++++++--
+ gcc/params.opt                                |  2 +-
+ .../gcc.dg/tree-ssa/loop-interchange-tlb-5.c  | 24 +++++++++
+ 4 files changed, 73 insertions(+), 8 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-tlb-5.c
+
+diff --git a/gcc/doc/params.texi b/gcc/doc/params.texi
+index 2292aee23..b198b3a62 100644
+--- a/gcc/doc/params.texi
++++ b/gcc/doc/params.texi
+@@ -1004,8 +1004,10 @@ fusion of the loops of a fusion group, may test at run time for overlap;
+ @paindex loop-interchange-tlb-entries
+ @item loop-interchange-tlb-entries
+ Loop interchange that would make a floating-point sum of the inner loop
+-is refused if the inner loop touches no more pages than this, since the
+-loop as it is may be vectorized and its pages stay in the TLB.  0 never
++is refused if the inner loop goes down one column and touches no more
++pages than this, since the loop as it is may be vectorized and its pages
++stay in the TLB.  An inner loop that goes down a column of two or more
++arrays is not refused.  0 never
+ refuses.  The default is 1536; on x86, @option{-mtune=native} sets it
+ to three quarters of the entries for 4 KB pages of the second-level TLB
+ of the processor.
+diff --git a/gcc/gimple-loop-interchange.cc b/gcc/gimple-loop-interchange.cc
+index e7b47a1a4..248aae786 100644
+--- a/gcc/gimple-loop-interchange.cc
++++ b/gcc/gimple-loop-interchange.cc
+@@ -2063,7 +2063,13 @@ should_interchange_loops (unsigned i_idx, unsigned o_idx,
+      three quarters of the 2,048 entries of the second-level TLB of the
+      machine it was measured on, which is what -mtune=native sets the
+      parameter to on x86.  With pages of 2 MB the same loops are never
+-     faster interchanged: the size of a page is a parameter too.  */
++     faster interchanged: the size of a page is a parameter too.
++
++     All of that is so if the inner loop goes down one column.  If it goes
++     down two or more, in different arrays, it is not vectorized to any
++     gain as it is, and interchange measured faster at every size: 1.04
++     to 1.65 times below the pages that the TLB holds, 5 to 7 times
++     above.  Such a loop is not refused.  */
+   if (new_fp_recurrence_p && innermost_loops_p
+       && param_loop_interchange_tlb_entries > 0 && deepest)
+     {
+@@ -2073,7 +2079,14 @@ should_interchange_loops (unsigned i_idx, unsigned o_idx,
+       if (niters >= 0)
+ 	{
+ 	  const unsigned HOST_WIDE_INT page = param_loop_interchange_page_size;
+-	  unsigned HOST_WIDE_INT pages = 0;
++	  /* The arrays that the loop walks, each with the most pages that
++	     one reference to it touches, and whether that is down a
++	     column: in steps larger than what is read or written.  Two
++	     references to one array are there if the loop around this
++	     one was unrolled and jammed; they are to neighbouring columns,
++	     on the same pages, and the array counts once.  */
++	  struct walked { tree base; unsigned HOST_WIDE_INT pages; bool column; };
++	  auto_vec<walked, 8> arrays;
+ 	  for (i = 0; datarefs.iterate (i, &dr); ++i)
+ 	    {
+ 	      tree s = (*DR_ACCESS_STRIDE (dr))[i_idx];
+@@ -2081,10 +2094,36 @@ should_interchange_loops (unsigned i_idx, unsigned o_idx,
+ 		continue;
+ 	      unsigned HOST_WIDE_INT step
+ 		= wi::abs (wi::to_widest (s)).to_uhwi ();
+-	      pages += (step >= page ? (unsigned HOST_WIDE_INT) niters
+-			: (unsigned HOST_WIDE_INT) niters * step / page);
++	      unsigned HOST_WIDE_INT n
++		= (step >= page ? (unsigned HOST_WIDE_INT) niters
++		   : (unsigned HOST_WIDE_INT) niters * step / page);
++	      tree size = TYPE_SIZE_UNIT (TREE_TYPE (DR_REF (dr)));
++	      bool column = (size && tree_fits_uhwi_p (size)
++			     && step > tree_to_uhwi (size));
++	      tree base = DR_BASE_OBJECT (dr);
++	      if (!base)
++		base = DR_BASE_ADDRESS (dr);
++	      walked *w = NULL;
++	      for (walked &other : arrays)
++		if (base && other.base && operand_equal_p (other.base, base, 0))
++		  w = &other;
++	      if (w)
++		{
++		  w->pages = MAX (w->pages, n);
++		  w->column |= column;
++		}
++	      else
++		arrays.safe_push ({ base, n, column });
++	    }
++	  unsigned HOST_WIDE_INT pages = 0;
++	  unsigned columns = 0;
++	  for (const walked &w : arrays)
++	    {
++	      pages += w.pages;
++	      columns += w.column;
+ 	    }
+-	  if (pages <= (unsigned) param_loop_interchange_tlb_entries)
++	  if (columns <= 1
++	      && pages <= (unsigned) param_loop_interchange_tlb_entries)
+ 	    {
+ 	      if (dump_file && (dump_flags & TDF_DETAILS))
+ 		fprintf (dump_file, "Interchange would make the inner loop a "
+diff --git a/gcc/params.opt b/gcc/params.opt
+index 9ee957c0a..da30dd52d 100644
+--- a/gcc/params.opt
++++ b/gcc/params.opt
+@@ -447,7 +447,7 @@ The maximum number of pairs of arrays that loop interchange may test at run time
+ 
+ -param=loop-interchange-tlb-entries=
+ Common Joined UInteger Var(param_loop_interchange_tlb_entries) Init(1536) Param Optimization
+-The number of pages that the inner loop may touch for loop interchange to be refused where it would make a floating-point sum of the inner loop; 0 never refuses.
++The number of pages that an inner loop that goes down one column may touch for loop interchange to be refused where it would make a floating-point sum of the inner loop; 0 never refuses.
+ 
+ -param=loop-interchange-page-size=
+ Common Joined UInteger Var(param_loop_interchange_page_size) Init(4096) IntegerRange(1, 1073741824) Param Optimization
+diff --git a/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-tlb-5.c b/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-tlb-5.c
+new file mode 100644
+index 000000000..e2281def8
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-tlb-5.c
+@@ -0,0 +1,24 @@
++/* A nest of 300 rows whose inner loop goes down a column of each of two
++   arrays.  With one column such a nest is left as it is
++   (loop-interchange-tlb-1.c); with two the inner loop as it is gains
++   little from being vectorized, interchange measured faster at every
++   size, and the loops are interchanged.  */
++/* { dg-do compile } */
++/* { dg-options "-O2 -floop-interchange -fdump-tree-linterchange-details" } */
++/* { dg-require-effective-target size32plus } */
++
++#define N 300
++#define M 1000
++double a[N][M], b[N][M], c[N][N];
++
++void
++syr2k (void)
++{
++  for (int i = 0; i < N; i++)
++    for (int k = 0; k < M; k++)
++      for (int j = 0; j < N; j++)
++	c[i][j] += a[j][k] * b[i][k] + b[j][k] * a[i][k];
++}
++
++/* { dg-final { scan-tree-dump-times "Loop_pair<outer:., inner:.> is interchanged" 1 "linterchange" } } */
++/* { dg-final { scan-tree-dump-not "would make the inner loop a floating-point sum" "linterchange" } } */
+-- 
+2.52.0
+
