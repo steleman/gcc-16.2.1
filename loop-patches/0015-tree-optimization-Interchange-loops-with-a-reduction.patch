@@ -1,0 +1,373 @@
+From ba7c27e40d0871ff334acd698245b279df96c1f1 Mon Sep 17 00:00:00 2001
+From: Stefan Teleman <stefan.teleman@gmail.com>
+Date: Sat, 2 Jan 2027 09:54:19 -0500
+Subject: [PATCH] tree-optimization: Interchange loops with a reduction whose
+ start is computed
+
+The matrix product is also written with the sum starting from a value
+that is computed from what its element holds:
+
+  for (i) for (j)
+    {
+      d[i][j] *= beta;
+      for (k) d[i][j] += c[i][k] * b[k][j];
+    }
+
+The reduction of the inner loop then starts from a value that is neither
+loaded nor a constant, and was not a simple reduction.  It is one now if
+the start is computed in the block in front of the inner loop from one
+load, of the memory that the reduction is stored to, by statements
+without side effects whose values are used for nothing else.  To undo
+the reduction, the load and the statements that depend on it go into the
+inner loop, where the start is taken in the first iteration and what the
+memory holds in the others, as for a start that is a constant.  The
+statements that do not depend on the load, such as those that compute
+its address, stay where they are.  A store of the start in front of the
+loop, which is there if the store of the reduction was left in the loop,
+is removed.
+
+1024 x 1024 doubles, declared arrays, x86-64, -O3 -march=native: 0.79 s
+to 0.20 s.  PolyBench, through pointers and with the test at run time:
+2mm 1.28 s to 0.29 s.  The results are those of -O0, also for arrays
+that overlap.  A nest whose start is used for something else as well is
+left.  execute.exp, tree-ssa.exp, vect.exp, ipa.exp and lto.exp: 47,670
+passes; the only failures are those of gcc.dg/vect/vect-alias-check-4.c,
+which are there without this change.
+
+gcc/ChangeLog:
+
+	* gimple-loop-interchange.cc (struct reduction): Add computed_start.
+	(computed_start_chain): New.
+	(loop_cand::classify_simple_reduction): Take a start that is
+	computed from the memory of the reduction.
+	(loop_cand::analyze_iloop_reduction_var): Allow a store of the
+	start in the outer loop.
+	(loop_cand::undo_simple_reduction): Move the statements that
+	compute the start into the inner loop.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.dg/tree-ssa/loop-interchange-start-1.c: New test.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ gcc/gimple-loop-interchange.cc                | 133 +++++++++++++++++-
+ .../tree-ssa/loop-interchange-start-1.c       | 127 +++++++++++++++++
+ 2 files changed, 257 insertions(+), 3 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-start-1.c
+
+diff --git a/gcc/gimple-loop-interchange.cc b/gcc/gimple-loop-interchange.cc
+index a3645e56c..7114f6505 100644
+--- a/gcc/gimple-loop-interchange.cc
++++ b/gcc/gimple-loop-interchange.cc
+@@ -150,6 +150,11 @@ typedef struct reduction
+      memory in the outer loop, in front of the inner loop, if there is
+      one.  It is not needed once the reduction is undone.  */
+   gimple *start_store;
++  /* INIT is computed in the outer loop from what the memory holds, as in
++     "x[i][j] *= beta" in front of the inner loop: PRODUCER is the load,
++     and the statements from it to the definition of INIT, all in one
++     block, are used for nothing else.  */
++  bool computed_start;
+   enum reduction_type type;
+ } *reduction_p;
+ 
+@@ -398,6 +403,72 @@ loop_cand::can_interchange_p (loop_cand *iloop)
+   return true;
+ }
+ 
++/* INIT_DEF computes, in one block, the value that a reduction starts from.
++   If it does so from one load and statements without side effects, returns
++   the load and puts into CHAIN, in the order of the block, the load and
++   the statements that depend on it, INIT_DEF last.  Statements that do
++   not depend on the load, such as those that compute its address, are
++   not in CHAIN.  Returns NULL otherwise.  */
++
++static gimple *
++computed_start_chain (gimple *init_def, vec<gimple *> *chain)
++{
++  basic_block bb = gimple_bb (init_def);
++  if (!is_gimple_assign (init_def) || gimple_vuse (init_def)
++      || gimple_has_side_effects (init_def))
++    return NULL;
++  gimple *load = NULL;
++  auto_vec<gimple *, 16> deps, worklist;
++  worklist.safe_push (init_def);
++  while (!worklist.is_empty ())
++    {
++      gimple *stmt = worklist.pop ();
++      if (deps.contains (stmt))
++	continue;
++      if (deps.length () > 16)
++	return NULL;
++      deps.safe_push (stmt);
++      use_operand_p use_p;
++      ssa_op_iter iter;
++      FOR_EACH_SSA_USE_OPERAND (use_p, stmt, iter, SSA_OP_USE)
++	{
++	  gimple *def = SSA_NAME_DEF_STMT (USE_FROM_PTR (use_p));
++	  if (is_a <gphi *> (def) || gimple_bb (def) != bb)
++	    continue;
++	  if (!is_gimple_assign (def) || gimple_has_side_effects (def))
++	    return NULL;
++	  if (gimple_vuse (def))
++	    {
++	      if (!gimple_assign_load_p (def) || (load && load != def))
++		return NULL;
++	      load = def;
++	    }
++	  worklist.safe_push (def);
++	}
++    }
++  if (!load)
++    return NULL;
++  /* From the load on, what uses a statement of the chain is in it.  */
++  chain->safe_push (load);
++  gimple_stmt_iterator gsi = gsi_for_stmt (load);
++  for (gsi_next (&gsi); !gsi_end_p (gsi); gsi_next (&gsi))
++    {
++      gimple *stmt = gsi_stmt (gsi);
++      if (!deps.contains (stmt))
++	continue;
++      use_operand_p use_p;
++      ssa_op_iter iter;
++      bool uses_chain = false;
++      FOR_EACH_SSA_USE_OPERAND (use_p, stmt, iter, SSA_OP_USE)
++	uses_chain |= chain->contains (SSA_NAME_DEF_STMT (USE_FROM_PTR (use_p)));
++      if (uses_chain)
++	chain->safe_push (stmt);
++      if (stmt == init_def)
++	break;
++    }
++  return chain->last () == init_def ? load : NULL;
++}
++
+ /* Programmers and optimizers (like loop store motion) may optimize code:
+ 
+      for (int i = 0; i < N; i++)
+@@ -437,7 +508,32 @@ loop_cand::classify_simple_reduction (reduction_p re)
+ 	return;
+ 
+       if (!gimple_assign_load_p (producer))
+-	return;
++	{
++	  /* The start may be computed from what the memory holds.  Then
++	     the statements that compute it, all in this block, read
++	     memory once and are used for nothing but the start.  */
++	  auto_vec<gimple *, 16> chain;
++	  gimple *load = computed_start_chain (producer, &chain);
++	  if (!load)
++	    return;
++	  /* What the statements compute is used by them only; the start
++	     itself by the reduction, and perhaps by a store, which is
++	     looked at below.  */
++	  for (gimple *stmt : chain)
++	    {
++	      if (stmt == producer)
++		continue;
++	      imm_use_iterator iter;
++	      use_operand_p use_p;
++	      FOR_EACH_IMM_USE_FAST (use_p, iter, gimple_assign_lhs (stmt))
++		if (!is_gimple_debug (USE_STMT (use_p))
++		    && !chain.contains (USE_STMT (use_p)))
++		  return;
++	    }
++	  producer = load;
++	  re->producer = load;
++	  re->computed_start = true;
++	}
+ 
+       re->init_ref = gimple_assign_rhs1 (producer);
+     }
+@@ -452,7 +548,7 @@ loop_cand::classify_simple_reduction (reduction_p re)
+       /* Stored in every iteration.  If it starts from a constant, the
+ 	 outer loop may store that constant to the same memory first.  */
+       consumer = re->consumer;
+-      if (!re->init_ref && gimple_store_p (consumer))
++      if ((!re->init_ref || re->computed_start) && gimple_store_p (consumer))
+ 	{
+ 	  basic_block bb = loop_preheader_edge (m_loop)->src;
+ 	  for (gimple_stmt_iterator gsi = gsi_start_bb (bb);
+@@ -572,6 +668,13 @@ loop_cand::analyze_iloop_reduction_var (tree var)
+ 	if (is_gimple_debug (stmt))
+ 	  continue;
+ 
++	/* Or by a store of the start in front of the loop, which has to
++	   turn out to be to the memory of the reduction.  */
++	if (gimple_assign_single_p (stmt) && gimple_store_p (stmt)
++	    && gimple_assign_rhs1 (stmt) == init
++	    && gimple_bb (stmt)->loop_father == m_outer)
++	  continue;
++
+ 	if (!flow_bb_inside_loop_p (m_loop, gimple_bb (stmt)))
+ 	  return false;
+       }
+@@ -945,7 +1048,31 @@ loop_cand::undo_simple_reduction (reduction_p re, bitmap dce_seeds)
+   tree new_var;
+ 
+   /* Prepare the initialization stmts and insert it to inner loop.  */
+-  if (re->producer != NULL)
++  if (re->computed_start)
++    {
++      /* The statements that compute the start go into the inner loop, the
++	 load first: it reads the reduction in every iteration, and what
++	 follows it gives the start, which is taken in the first.  */
++      auto_vec<gimple *, 16> chain;
++      computed_start_chain (SSA_NAME_DEF_STMT (re->init), &chain);
++      gimple_set_vuse (re->producer, NULL_TREE);
++      update_stmt (re->producer);
++      for (gimple *moved : chain)
++	{
++	  from = gsi_for_stmt (moved);
++	  gsi_remove (&from, false);
++	  gimple_seq_add_stmt_without_update (&stmts, moved);
++	}
++      induction_p iv = m_inductions[0];
++      tree cond = make_ssa_name (boolean_type_node);
++      stmt = gimple_build_assign (cond, NE_EXPR, iv->var, iv->init_val);
++      gimple_seq_add_stmt_without_update (&stmts, stmt);
++      new_var = copy_ssa_name (re->var);
++      stmt = gimple_build_assign (new_var, COND_EXPR, cond,
++				  gimple_assign_lhs (re->producer), re->init);
++      gimple_seq_add_stmt_without_update (&stmts, stmt);
++    }
++  else if (re->producer != NULL)
+     {
+       gimple_set_vuse (re->producer, NULL_TREE);
+       update_stmt (re->producer);
+diff --git a/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-start-1.c b/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-start-1.c
+new file mode 100644
+index 000000000..0ea015476
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/tree-ssa/loop-interchange-start-1.c
+@@ -0,0 +1,127 @@
++/* A sum of the inner loop that starts from a value computed from what
++   its element holds, "x[i][j] *= beta" in front of the loop.  The
++   statements that compute the start go into the inner loop, where the
++   start is taken in the first iteration, and the loops are interchanged:
++   for declared arrays, and through pointers behind a test at run time.
++   If the start is used for something else as well, the loops stay.  */
++/* { dg-do run } */
++/* { dg-options "-O2 -floop-interchange -fno-tree-vectorize -fdump-tree-linterchange-details" } */
++/* { dg-require-effective-target size32plus } */
++
++#define N 120
++double ga[N][N], gb[N][N], gd[N][N], ge[N];
++
++__attribute__((noipa)) void
++arrays (double beta)
++{
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      {
++	gd[i][j] *= beta;
++	for (int k = 0; k < N; k++)
++	  gd[i][j] += ga[i][k] * gb[k][j];
++      }
++}
++
++__attribute__((noipa)) void
++pointers (double *d, double *c, double *b, double beta)
++{
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      {
++	d[i * N + j] *= beta;
++	for (int k = 0; k < N; k++)
++	  d[i * N + j] += c[i * N + k] * b[k * N + j];
++      }
++}
++
++__attribute__((noipa)) void
++two_uses (double *d, double *c, double *b, double beta, double *e)
++{
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      {
++	double t = d[i * N + j] * beta;
++	e[j] = t;
++	d[i * N + j] = t;
++	for (int k = 0; k < N; k++)
++	  d[i * N + j] += c[i * N + k] * b[k * N + j];
++      }
++}
++
++__attribute__((noipa, optimize ("O0"))) void
++reference (double *d, double *c, double *b, double beta, double *e)
++{
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      {
++	double t = d[i * N + j] * beta;
++	if (e)
++	  e[j] = t;
++	d[i * N + j] = t;
++	for (int k = 0; k < N; k++)
++	  d[i * N + j] += c[i * N + k] * b[k * N + j];
++      }
++}
++
++static double buf[2][4 * N * N], re[N];
++
++int
++main (void)
++{
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      {
++	ga[i][j] = buf[1][i * N + j] = ((i * 7 + j) % 13) / 8.0;
++	gb[i][j] = buf[1][N * N + i * N + j] = ((i + j * 3) % 11) / 4.0;
++	gd[i][j] = buf[1][2 * N * N + i * N + j] = (i - j) / 16.0;
++      }
++  arrays (0.75);
++  reference (buf[1] + 2 * N * N, buf[1], buf[1] + N * N, 0.75, 0);
++  for (int i = 0; i < N; i++)
++    for (int j = 0; j < N; j++)
++      if (gd[i][j] != buf[1][2 * N * N + i * N + j])
++	__builtin_abort ();
++
++  for (int which = 0; which < 6; which++)
++    for (int two = 0; two < 2; two++)
++      {
++	double *p[2][3];
++	for (int v = 0; v < 2; v++)
++	  {
++	    for (int i = 0; i < 4 * N * N; i++)
++	      buf[v][i] = ((i * 7) % 13) / 1024.0;
++	    /* Apart, or overlapping in one of five ways.  */
++	    double *a = buf[v], *b = buf[v] + N * N, *c = buf[v] + 2 * N * N;
++	    if (which == 1)
++	      c = a + N * N / 2;
++	    if (which == 2)
++	      c = b + 5;
++	    if (which == 3)
++	      c = a;
++	    if (which == 4)
++	      a = c + 3;
++	    if (which == 5)
++	      b = c - N;
++	    p[v][0] = c, p[v][1] = a, p[v][2] = b;
++	  }
++	if (two)
++	  two_uses (p[0][0], p[0][1], p[0][2], 1.25, ge);
++	else
++	  pointers (p[0][0], p[0][1], p[0][2], 1.25);
++	reference (p[1][0], p[1][1], p[1][2], 1.25, two ? re : 0);
++	for (int i = 0; i < 4 * N * N; i++)
++	  if (buf[0][i] != buf[1][i]
++	      && !(buf[0][i] != buf[0][i] && buf[1][i] != buf[1][i]))
++	    __builtin_abort ();
++	if (two)
++	  for (int i = 0; i < N; i++)
++	    if (ge[i] != re[i] && !(ge[i] != ge[i] && re[i] != re[i]))
++	      __builtin_abort ();
++      }
++  return 0;
++}
++
++/* The two that are taken, and the one with a test at run time.  */
++/* { dg-final { scan-tree-dump-times "Loop_pair<outer:., inner:.> is interchanged" 2 "linterchange" } } */
++/* { dg-final { scan-tree-dump-times "is versioned" 1 "linterchange" } } */
+-- 
+2.52.0
+

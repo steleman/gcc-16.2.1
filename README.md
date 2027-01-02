@@ -13,7 +13,7 @@ proposed to the GCC project.
 | Branch | Contents |
 |---|---|
 | `main` | The tarball, Fedora's patches, and the nine patches of the large code model series. The first set of RPMs (`lpic1`) was built from it. |
-| `loop-work` | `main` plus fourteen patches for loop optimizations: array remapping, loop fusion at link time, loop unfolding, three supporting options, `#pragma loopopt`, and loop interchange of the matrix product. The current RPMs (`lpic2.loop1`) are built from the first nine. |
+| `loop-work` | `main` plus fifteen patches for loop optimizations: array remapping, loop fusion at link time, loop unfolding, three supporting options, `#pragma loopopt`, and loop interchange of the matrix product. The current RPMs (`lpic2.loop1`) are built from the first nine. |
 | `research-docs` | The documents (LaTeX and PDF) that describe the loop work in GCC and LLVM. No source. |
 
 ## How `main` is built up
@@ -47,8 +47,8 @@ linker that implement the same sequences:
 
 ## The loop work on this branch
 
-This branch, `loop-work`, is `main` plus fourteen commits. The current RPMs
-are built from the first nine; the last five (2 and 3 January 2027) are
+This branch, `loop-work`, is `main` plus fifteen commits. The current RPMs
+are built from the first nine; the last six (2 and 3 January 2027) are
 not in them.
 
 | Option | What it does |
@@ -85,9 +85,15 @@ changes what `-O3` does for every program.
 reached through pointers is interchanged in a version that runs if a test
 at run time finds the arrays apart; a copy of the nest as it was runs
 otherwise. `--param loop-interchange-max-overlap-checks=0` turns the test
-off. PolyBench 3mm: 1.91 s to 0.42 s.
+off. PolyBench 3mm: 1.90 s to 0.42 s.
 
-The fourteen commits are also in `loop-patches/` as patch files. The first
+**A start that is computed** (patch 0015): the sum that begins with
+`d[i][j] *= beta` in front of the inner loop is interchanged as well.
+PolyBench 2mm: 1.28 s to 0.29 s. With the test at run time two PolyBench
+kernels are slower, syrk by 15 per cent and lu by 4: GCC's model of
+profit interchanges a nest there that is better left.
+
+The fifteen commits are also in `loop-patches/` as patch files. The first
 nine are in `rpm/loop-patches/` under the names that the spec file gives
 them.
 
