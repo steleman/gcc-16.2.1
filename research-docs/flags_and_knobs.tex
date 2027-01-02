@@ -2508,8 +2508,8 @@ by 1024: 0.79 to 0.20 seconds. Test:
 \textbf{This changes what \flag{-O3} does in GCC for every program},
 unlike the Clang change, which is behind an option. Checked:
 all of GCC's C test suite (\texttt{make check-gcc}) against a build of
-the tree before the loop work, last on 5~January 2027 with all twenty-two
-patches: 216,395 passes, and the same 79 failures as without the loop
+the tree before the loop work, last on 5~January 2027 with all twenty-three
+patches: 216,398 passes, and the same 79 failures as without the loop
 work. Tests:
 \path{gcc.dg/tree-ssa/loop-interchange-fp-1.c} and \path{-2.c}. It is
 patch 0010 of the loop work and is \textbf{not in the packages} built on
@@ -2604,11 +2604,14 @@ refuses). On x86, \flag{-march=native} sets $n$ to three quarters of
 the second-level TLB of the processor, and
 \flag{--param loop-interchange-page-size=}$n$ (4096) is the size of a
 page for the count; with pages of 2~MB the interchange measured slower
-at every size. PolyBench's syrk was 11 per cent slower without this rule; at
+at every size. The rule is for an inner loop that goes down a column of
+one array: with two or more, as in syr2k, the loop as written gains
+little from being vectorized, interchange measured faster at every
+size, and it is not refused (patch 0023). PolyBench's syrk was 11 per cent slower without this rule; at
 2.2 times its size interchange makes it 3 times faster, and the rule
 lets that through. The design document for loop nests has the
 measurements. Tests: \path{gcc.dg/tree-ssa/loop-interchange-tlb-1.c} to
-\path{-4.c}.
+\path{-5.c}.
 
 Tests of the test at run time:
 \path{gcc.dg/tree-ssa/loop-interchange-overlap-1.c} to \path{-3.c}.

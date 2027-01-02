@@ -426,8 +426,51 @@ GLIBC_TUNABLES=glibc.malloc.hugetlb=1 ./syrk
 \item \textbf{On AArch64 the default stays}: GCC has no table of TLB
   sizes for it, and there is no machine here to measure on.
 \item syr2k, which walks two columns, gains from 500 rows on (1.04
-  times; 1.7 times at 900). The rule counts its pages twice and still
-  refuses it up to 768 rows. That is left as it is.
+  times; 1.7 times at 900), where the rule refused it up to 768 rows.
+\end{itemize}
+
+\subsubsection*{One column or more}
+
+Why syr2k turns so much earlier than syrk was measured with a kernel
+made for it: the product above with one, two or three terms, each of
+which walks another array down a column (600 columns; gain is the time
+as written over the time interchanged):
+
+\begin{center}
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+Rows & One column & Two columns & Three columns \\
+\midrule
+200  & 0.60 & 1.04 & 1.32 \\
+400  & 0.57 & 1.21 & 1.36 \\
+650  & 0.74 & 1.33 & 1.64 \\
+800  & 0.81 & 1.29 & 4.30 \\
+1000 & 0.83 & 1.57 & 7.42 \\
+1300 & 0.81 & 5.27 & 6.85 \\
+1600 & 0.82 & 5.79 & 6.75 \\
+2000 & 1.02 & 5.79 & 6.55 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item \textbf{The TLB gives out at the same place for all three:} where
+  the columns together are on some 2,000 pages (2,000 rows of one,
+  1,000 to 1,300 of two, 650 to 800 of three).
+\item \textbf{Below that, the loops as written win only with one
+  column.} With two or three the inner loop as written gains little
+  from being vectorized, and interchange is faster at every size.
+\item \textbf{The rule now refuses only an inner loop that goes down a
+  column of one array} (patch 0023). syr2k is interchanged at every
+  size; at 300 rows, where it takes 0.03 seconds, that is 8\% slower,
+  and from 500 rows on it is faster.
+\item \textbf{The pages of an array are counted once.} GCC unrolls and
+  jams the loop around the inner one before it looks at the
+  interchange, so that the inner loop has two references to
+  neighbouring columns of one array, on the same pages; they were
+  counted twice.
+\item No kernel of PolyBench changes at its LARGE size: syr2k was
+  interchanged there before.
 \end{itemize}
 
 \textbf{One difference from Clang:} this changes what \flag{-O3} does in
@@ -436,7 +479,7 @@ pragma.
 
 \textbf{Checked with all of GCC's C test suite} (\texttt{make
 check-gcc}), against a build of the same tree before any of the loop
-work, last on 5~January 2027 with all twenty-two patches: 216,395 passes
+work, last on 5~January 2027 with all twenty-three patches: 216,398 passes
 with the loop work and 216,242 without, the
 difference being the tests that the loop work adds. The failures are the
 same in both, 79 of them, in tests of debug information, of the x86
@@ -1045,7 +1088,7 @@ Tests, in GCC, all in \path{gcc.dg/tree-ssa/}:
 \item \path{loop-interchange-fp-1.c} and \path{loop-interchange-fp-2.c}
 \item \path{loop-interchange-overlap-1.c}, \path{-2.c} and \path{-3.c}
 \item \path{loop-interchange-start-1.c}
-\item \path{loop-interchange-tlb-1.c} to \path{-4.c}
+\item \path{loop-interchange-tlb-1.c} to \path{-5.c}
 \item \path{loopopt-fuse-group-1.c} to \path{loopopt-fuse-group-4.c}
 \end{itemize}
 
@@ -1067,8 +1110,10 @@ branch \texttt{loop-work} of \url{https://github.com/steleman/gcc-16.2.1}.
   always what it does when it runs: for adi it cannot say, and it takes
   the nest.
 \item \textbf{GCC's rule for the TLB} follows the processor on x86 only,
-  and was measured on one machine; for two columns it refuses some
-  interchanges that would gain up to a fifth.
+  and was measured on one machine. Between 1,500 and 2,000 rows a loop
+  with one column is interchanged where it would be up to a fifth
+  faster as written: the number is where syrk turns, and the kernel
+  made for the measurement turns later.
 \item \textbf{Clang} has no such rule; its pass did not take syrk or
   syr2k.
 \item \textbf{Rows whose length is known only at run time.} The
