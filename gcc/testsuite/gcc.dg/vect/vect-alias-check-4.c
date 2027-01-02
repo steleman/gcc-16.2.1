@@ -16,7 +16,7 @@ f1 (int a[][N], int b[][N]) /* { dg-message "vectorized 0 loops in function" } *
 {
   for (int i = 0; i < N; ++i) /* { dg-missed "couldn't vectorize loop" } */
     a[0][i] += b[0][i];
-  /* { dg-message "will not create alias checks, as --param vect-max-version-for-alias-checks == 0" "" { target *-*-* } .-2 } */
+  /* { dg-message "will not create alias checks, as -fruntime-overlap-check= or --param vect-max-version-for-alias-checks is 0" "" { target *-*-* } .-2 } */
 }
 
 void
@@ -24,7 +24,7 @@ f2 (union u *a, union u *b) /* { dg-message "vectorized 0 loops in function" } *
 {
   for (int i = 0; i < N; ++i) /* { dg-missed "couldn't vectorize loop" } */
     a->f.b.a[i] += b->g.e.a[i];
-  /* { dg-message "will not create alias checks, as --param vect-max-version-for-alias-checks == 0" "" { target *-*-* } .-2 } */
+  /* { dg-message "will not create alias checks, as -fruntime-overlap-check= or --param vect-max-version-for-alias-checks is 0" "" { target *-*-* } .-2 } */
 }
 
 void
