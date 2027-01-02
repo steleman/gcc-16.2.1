@@ -10810,6 +10810,16 @@ caution given for that option applies.
 @item overlap_checks(@var{n})
 The number of run-time tests for overlap that the vectorizer may give the
 loop, as @option{-fruntime-overlap-check=@var{n}}.
+@item fuse_group(@var{n})
+In front of a loop or a loop nest.  Loops of one function that follow one
+another and were given the same @var{n}, a number below 255, are fused:
+they run as one loop, if they have the same number of iterations and no
+iteration of a later loop depends on a later iteration of an earlier one.
+For loop nests that is known where the loops go through the same rows of
+declared arrays.  No option is needed.  Loops that were given different
+numbers stay apart, and so do a loop with a number and one without, also
+with @option{-flto-loop-fusion}.
+
 @item fuse
 @itemx nofuse
 For a function: with @option{-flto-loop-fusion}, a function with
@@ -10828,7 +10838,7 @@ items cannot be given with @code{push}.
 The spelling is shared with Clang, and the items that only Clang acts on
 are accepted and ignored: @code{unroll_remainder(@var{layout})},
 @code{unroll_min_trip(@var{n})}, @code{split}, @code{nosplit},
-@code{polyhedral}, @code{nopolyhedral} and @code{fuse_group(@var{n})}.  A
+@code{polyhedral} and @code{nopolyhedral}.  A
 pragma that is not understood is ignored with a warning
 (@option{-Wpragmas}).
 

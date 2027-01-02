@@ -254,8 +254,7 @@ static unsigned
 vect_max_alias_checks (loop_vec_info loop_vinfo)
 {
   /* "#pragma loopopt overlap_checks(N)" comes first.  */
-  unsigned said = (LOOP_VINFO_LOOP (loop_vinfo)->loopopt
-		   >> LOOPOPT_OVERLAP_CHECKS_SHIFT);
+  unsigned said = LOOPOPT_OVERLAP_CHECKS (LOOP_VINFO_LOOP (loop_vinfo)->loopopt);
   if (said)
     return said - 1;
   if (flag_runtime_overlap_check >= 0)
@@ -4475,8 +4474,7 @@ vect_prune_runtime_alias_test_list (loop_vec_info loop_vinfo)
      it is; the default is lower with the cheap cost model.  */
   unsigned limit = vect_max_alias_checks (loop_vinfo);
   if (flag_runtime_overlap_check < 0
-      && !(LOOP_VINFO_LOOP (loop_vinfo)->loopopt
-	   >> LOOPOPT_OVERLAP_CHECKS_SHIFT)
+      && !LOOPOPT_OVERLAP_CHECKS (LOOP_VINFO_LOOP (loop_vinfo)->loopopt)
       && loop_cost_model (LOOP_VINFO_LOOP (loop_vinfo)) == VECT_COST_MODEL_CHEAP)
     limit = limit * 6 / 10;
   if (count > limit)

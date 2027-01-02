@@ -1079,8 +1079,16 @@ enum annot_expr_kind {
 #define LOOPOPT_UNCONDITIONAL_STORES	4
 #define LOOPOPT_INTERCHANGE		8
 #define LOOPOPT_NOINTERCHANGE		16
-/* From this bit on: the N of overlap_checks(N), plus one.  */
+/* From this bit on, in 13 bits: the N of overlap_checks(N), plus one.  */
 #define LOOPOPT_OVERLAP_CHECKS_SHIFT	8
+#define LOOPOPT_OVERLAP_CHECKS_MASK	0x1fffu
+#define LOOPOPT_OVERLAP_CHECKS(X) \
+  (((X) >> LOOPOPT_OVERLAP_CHECKS_SHIFT) & LOOPOPT_OVERLAP_CHECKS_MASK)
+/* From this bit on, in 8 bits: the N of fuse_group(N), plus one.  */
+#define LOOPOPT_FUSE_GROUP_SHIFT	21
+#define LOOPOPT_FUSE_GROUP_MASK		0xffu
+#define LOOPOPT_FUSE_GROUP(X) \
+  (((X) >> LOOPOPT_FUSE_GROUP_SHIFT) & LOOPOPT_FUSE_GROUP_MASK)
 
 /* The kind of a TREE_CLOBBER_P CONSTRUCTOR node.  Other than _UNDEF, these are
    in roughly sequential order.  */

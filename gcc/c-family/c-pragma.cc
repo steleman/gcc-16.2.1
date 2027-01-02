@@ -1139,7 +1139,7 @@ handle_pragma_target(cpp_reader *)
    The spelling is shared with Clang, so that a source file needs no
    #ifdef, and Clang's items are accepted and do nothing here:
    unroll_remainder(loop|chain|binary|table), unroll_min_trip(N), split,
-   nosplit, polyhedral, nopolyhedral, fuse_group(N).
+   nosplit, polyhedral, nopolyhedral.
 
    It is implemented for C.  */
 
@@ -1162,13 +1162,17 @@ static location_t loopopt_next_loop_loc;
 static void
 loopopt_add (loopopt_info *to, const loopopt_info &from)
 {
-  const unsigned low = (1u << LOOPOPT_OVERLAP_CHECKS_SHIFT) - 1;
+  const unsigned checks = (LOOPOPT_OVERLAP_CHECKS_MASK
+			   << LOOPOPT_OVERLAP_CHECKS_SHIFT);
+  const unsigned group = LOOPOPT_FUSE_GROUP_MASK << LOOPOPT_FUSE_GROUP_SHIFT;
   if (from.loop & (LOOPOPT_UNFOLD | LOOPOPT_NOUNFOLD))
     to->loop &= ~(LOOPOPT_UNFOLD | LOOPOPT_NOUNFOLD);
   if (from.loop & (LOOPOPT_INTERCHANGE | LOOPOPT_NOINTERCHANGE))
     to->loop &= ~(LOOPOPT_INTERCHANGE | LOOPOPT_NOINTERCHANGE);
-  if (from.loop & ~low)
-    to->loop &= low;
+  if (from.loop & checks)
+    to->loop &= ~checks;
+  if (from.loop & group)
+    to->loop &= ~group;
   to->loop |= from.loop;
   if (from.fuse)
     to->fuse = from.fuse;
@@ -1244,7 +1248,7 @@ handle_pragma_loopopt (cpp_reader *)
 
       if (!strcmp (name, "overlap_checks"))
 	{
-	  if (!number)
+	  if (!number || tree_to_uhwi (arg) >= LOOPOPT_OVERLAP_CHECKS_MASK)
 	    {
 	      warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
 			  "expected %<overlap_checks(N)%> with N a number; "
@@ -1282,14 +1286,15 @@ handle_pragma_loopopt (cpp_reader *)
 	}
       else if (!strcmp (name, "fuse_group"))
 	{
-	  /* Clang's.  */
-	  if (!number)
+	  if (!number || tree_to_uhwi (arg) >= LOOPOPT_FUSE_GROUP_MASK)
 	    {
 	      warning_at (loc, OPT_Wpragmas, "malformed %<#pragma loopopt%>: "
-			  "expected %<fuse_group(N)%> with N a number; "
-			  "ignored");
+			  "expected %<fuse_group(N)%> with N a number below "
+			  "255; ignored");
 	      return;
 	    }
+	  info.loop |= ((unsigned) tree_to_uhwi (arg) + 1)
+		       << LOOPOPT_FUSE_GROUP_SHIFT;
 	}
       else if (arg_type != CPP_EOF)
 	{

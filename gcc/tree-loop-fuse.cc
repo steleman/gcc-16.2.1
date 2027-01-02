@@ -110,8 +110,6 @@ no (class loop *loop, const char *why)
 static bool
 analyze (class loop *loop, fuse_loop *fl)
 {
-  if (loop->inner)
-    return no (loop, "not innermost");
   fl->loop = loop;
   fl->header = loop->header;
   fl->exit = single_exit (loop);
@@ -341,6 +339,67 @@ independent_or_in_step (gimple *a, class loop *la, gimple *b, class loop *lb)
   return ok;
 }
 
+/* For loops that have loops inside them.  Do A in LA and B in LB go, in
+   each iteration of LA and LB, to a part of one array that no other
+   iteration goes to, or never to the same memory?  The part is a
+   subscript: the same one of the same declared array in both, a function
+   of the counter of LA and of LB alone that is the same in both, as the
+   row "i" of "x[i][j]" is.  */
+
+static bool
+independent_or_in_same_row (gimple *a, class loop *la, gimple *b,
+			    class loop *lb)
+{
+  tree ra = memory_ref (a), rb = memory_ref (b);
+  if (!refs_may_alias_p (ra, rb))
+    return true;
+  data_reference_p da
+    = create_data_ref (loop_preheader_edge (la), loop_containing_stmt (a),
+		       ra, a, !gimple_vdef (a), false);
+  data_reference_p db
+    = create_data_ref (loop_preheader_edge (lb), loop_containing_stmt (b),
+		       rb, b, !gimple_vdef (b), false);
+  bool ok = false;
+  if (DR_BASE_OBJECT (da) && DR_BASE_OBJECT (db)
+      /* A declared array: the analysis writes it as MEM[&array].  */
+      && (DECL_P (DR_BASE_OBJECT (da))
+	  || (TREE_CODE (DR_BASE_OBJECT (da)) == MEM_REF
+	      && TREE_CODE (TREE_OPERAND (DR_BASE_OBJECT (da), 0)) == ADDR_EXPR
+	      && DECL_P (TREE_OPERAND (TREE_OPERAND (DR_BASE_OBJECT (da), 0),
+				       0))
+	      && integer_zerop (TREE_OPERAND (DR_BASE_OBJECT (da), 1))))
+      && operand_equal_p (DR_BASE_OBJECT (da), DR_BASE_OBJECT (db), 0)
+      && DR_NUM_DIMENSIONS (da) == DR_NUM_DIMENSIONS (db))
+    for (unsigned i = 0; i < DR_NUM_DIMENSIONS (da) && !ok; ++i)
+      {
+	tree fa = DR_ACCESS_FN (da, i), fb = DR_ACCESS_FN (db, i);
+	ok = (TREE_CODE (fa) == POLYNOMIAL_CHREC
+	      && TREE_CODE (fb) == POLYNOMIAL_CHREC
+	      && CHREC_VARIABLE (fa) == (unsigned) la->num
+	      && CHREC_VARIABLE (fb) == (unsigned) lb->num
+	      && TREE_CODE (CHREC_LEFT (fa)) == INTEGER_CST
+	      && TREE_CODE (CHREC_RIGHT (fa)) == INTEGER_CST
+	      && !integer_zerop (CHREC_RIGHT (fa))
+	      && operand_equal_p (CHREC_LEFT (fa), CHREC_LEFT (fb), 0)
+	      && operand_equal_p (CHREC_RIGHT (fa), CHREC_RIGHT (fb), 0));
+      }
+  free_data_ref (da);
+  free_data_ref (db);
+  return ok;
+}
+
+/* The group that "#pragma loopopt fuse_group(N)" gave LOOP or a loop
+   around it, plus one; 0 if none.  */
+
+static unsigned
+fuse_group (class loop *loop)
+{
+  for (; loop && loop->num; loop = loop_outer (loop))
+    if (unsigned group = LOOPOPT_FUSE_GROUP (loop->loopopt))
+      return group;
+  return 0;
+}
+
 /* May FIRST and SECOND be fused, with BETWEEN between them?  */
 
 static bool
@@ -386,10 +445,12 @@ can_fuse (const fuse_loop &first, const fuse_loop &second,
 	}
     }
 
+  bool nests = l1->inner || l2->inner;
   for (gimple *a : m1)
     for (gimple *b : m2)
       if ((gimple_vdef (a) || gimple_vdef (b))
-	  && !independent_or_in_step (a, l1, b, l2))
+	  && !(nests ? independent_or_in_same_row (a, l1, b, l2)
+	       : independent_or_in_step (a, l1, b, l2)))
 	return no (l1, "the next loop may depend on a later iteration");
   return true;
 }
@@ -420,17 +481,55 @@ fuse (const fuse_loop &first, const fuse_loop &second,
       gsi_next (&gsi);
     }
 
-  /* The phis of the second header move to the first.  */
+  /* The phis of the second header move to the first.  A counter that
+     the first loop has as well, with the same start and step, is that
+     counter from now on: the loops inside two fused loops can then be
+     seen to go to the same rows.  */
   struct moved { tree result, init, next; };
   auto_vec<moved> phis;
+  auto_vec<std::pair<tree, tree> > same_counter;
   for (gphi_iterator gsi = gsi_start_phis (h2); !gsi_end_p (gsi);)
     {
       gphi *phi = gsi.phi ();
-      if (!virtual_operand_p (gimple_phi_result (phi)))
-	phis.safe_push ({ gimple_phi_result (phi),
-			  PHI_ARG_DEF_FROM_EDGE (phi, second.entry),
-			  PHI_ARG_DEF_FROM_EDGE (phi, second.latch) });
+      tree res = gimple_phi_result (phi);
+      if (!virtual_operand_p (res))
+	{
+	  tree twin = NULL_TREE;
+	  affine_iv iv2;
+	  if (simple_iv (second.loop, second.loop, res, &iv2, false))
+	    for (auto &p : latch_args)
+	      {
+		tree res1 = gimple_phi_result (p.first);
+		affine_iv iv1;
+		if (types_compatible_p (TREE_TYPE (res1), TREE_TYPE (res))
+		    && simple_iv (first.loop, first.loop, res1, &iv1, false)
+		    && operand_equal_p (iv1.base, iv2.base, 0)
+		    && operand_equal_p (iv1.step, iv2.step, 0))
+		  {
+		    twin = res1;
+		    break;
+		  }
+	      }
+	  if (twin)
+	    same_counter.safe_push (std::make_pair (res, twin));
+	  else
+	    phis.safe_push ({ res,
+			      PHI_ARG_DEF_FROM_EDGE (phi, second.entry),
+			      PHI_ARG_DEF_FROM_EDGE (phi, second.latch) });
+	}
       remove_phi_node (&gsi, false);
+    }
+  for (auto &p : same_counter)
+    {
+      imm_use_iterator iter;
+      gimple *use_stmt;
+      use_operand_p use_p;
+      FOR_EACH_IMM_USE_STMT (use_stmt, iter, p.first)
+	{
+	  FOR_EACH_IMM_USE_ON_STMT (use_p, iter)
+	    SET_USE (use_p, p.second);
+	  update_stmt (use_stmt);
+	}
     }
 
   /* A memory phi between the loops has one argument: what uses it uses
@@ -493,27 +592,45 @@ fuse (const fuse_loop &first, const fuse_loop &second,
     }
 }
 
+/* Fuses the loops of FUN that can be fused; if ONLY_GROUPS, only those
+   that "#pragma loopopt fuse_group" gave the same group.  Loops that were
+   given different groups, and a loop with a group and one without, stay
+   apart in any case.  */
+
 unsigned
-fuse_loops (function *fun)
+fuse_loops (function *fun, bool only_groups)
 {
   unsigned fused = 0;
   bool again = true;
   while (again)
     {
       again = false;
-      for (auto loop : loops_list (fun, LI_ONLY_INNERMOST))
+      for (auto loop : loops_list (fun, 0))
 	{
 	  fuse_loop first, second;
 	  auto_vec<basic_block> between;
+	  if (only_groups && !fuse_group (loop))
+	    continue;
 	  if (!analyze (loop, &first))
 	    continue;
 	  class loop *next = next_loop (first, &between);
-	  if (!next || next == loop || !analyze (next, &second)
+	  if (!next || next == loop)
+	    continue;
+	  if (fuse_group (loop) != fuse_group (next))
+	    {
+	      no (loop, "not in one fusion group with the next loop");
+	      continue;
+	    }
+	  if (!analyze (next, &second)
 	      || !can_fuse (first, second, between))
 	    continue;
 	  if (dump_file)
 	    fprintf (dump_file, "loop-fuse: loops %d and %d fused\n",
 		     loop->num, next->num);
+	  /* The loop that results is found anew below, and what the
+	     pragma said about the first loop would be lost with it.  */
+	  basic_block header = first.header;
+	  unsigned loopopt = loop->loopopt;
 	  fuse (first, second, between);
 	  fused++;
 
@@ -525,6 +642,8 @@ fuse_loops (function *fun)
 	  update_ssa (TODO_update_ssa_only_virtuals);
 	  cleanup_tree_cfg ();
 	  scev_reset ();
+	  if (header->loop_father->header == header)
+	    header->loop_father->loopopt |= loopopt;
 	  again = true;
 	  break;
 	}
@@ -554,7 +673,7 @@ public:
 
   bool gate (function *) final override
   {
-    return optimize && flag_lto_loop_fusion;
+    return optimize;
   }
 
   unsigned int execute (function *fun) final override
@@ -564,25 +683,40 @@ public:
        it are taken.  */
     if (lookup_attribute ("loopopt nofuse", DECL_ATTRIBUTES (fun->decl)))
       return 0;
-    static int selected = -1;
-    if (selected < 0)
+    bool all = flag_lto_loop_fusion;
+    if (all)
       {
-	selected = 0;
-	cgraph_node *node;
-	FOR_EACH_FUNCTION (node)
-	  if (lookup_attribute ("loopopt fuse", DECL_ATTRIBUTES (node->decl)))
-	    selected = 1;
+	static int selected = -1;
+	if (selected < 0)
+	  {
+	    selected = 0;
+	    cgraph_node *node;
+	    FOR_EACH_FUNCTION (node)
+	      if (lookup_attribute ("loopopt fuse",
+				    DECL_ATTRIBUTES (node->decl)))
+		selected = 1;
+	  }
+	if (selected
+	    && !lookup_attribute ("loopopt fuse", DECL_ATTRIBUTES (fun->decl)))
+	  all = false;
       }
-    if (selected
-	&& !lookup_attribute ("loopopt fuse", DECL_ATTRIBUTES (fun->decl)))
-      return 0;
+    /* Without the option, and for a function that the option leaves out,
+       only the loops that "#pragma loopopt fuse_group" names.  */
+    if (!all)
+      {
+	bool groups = false;
+	for (auto loop : loops_list (fun, 0))
+	  groups |= LOOPOPT_FUSE_GROUP (loop->loopopt) != 0;
+	if (!groups)
+	  return 0;
+      }
 
     loop_optimizer_init (LOOPS_NORMAL | LOOPS_HAVE_RECORDED_EXITS);
     unsigned fused = 0;
     if (number_of_loops (fun) > 2)
       {
 	scev_initialize ();
-	fused = fuse_loops (fun);
+	fused = fuse_loops (fun, !all);
 	scev_finalize ();
       }
     loop_optimizer_finalize ();
